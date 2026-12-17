@@ -279,12 +279,12 @@ fn run(cli: &Cli) -> Result<Value> {
                 bail!("data stale or last sync failed, refresh before continuing")
             }?;
             if notify {
-                finance::notify::send(
+                finance::notify::send_markdown(
                     conf.telegram_file.as_ref().unwrap(),
-                    value["summary"].as_str().context("missing summary")?,
+                    &value.telegram(),
                 )?;
             }
-            Ok(value)
+            Ok(json!(value))
         }
         Action::Status => Ok(json!({"ready":ready,"refreshed":dates})),
         Action::Connections => Ok(Value::Array(
@@ -356,16 +356,13 @@ fn run(cli: &Cli) -> Result<Value> {
                 Action::Forecast { until } => {
                     let mut scenario = conf;
                     scenario.planning_end = Some(until);
-                    let mut preview = report::daily(&scenario, &mut store, today, false)?;
+                    let preview = report::daily(&scenario, &mut store, today, false)?;
                     ensure!(
-                        preview["review"] == json!([]),
+                        preview.review.is_empty(),
                         "forecast withheld, inspect finance daily --json for conflicts"
                     );
-                    let horizon = preview["forecasts"]
-                        .as_array_mut()
-                        .and_then(|v| v.last_mut())
-                        .context("no forecast available")?;
-                    Ok(horizon["balances"].take())
+                    let horizon = preview.forecasts.last().context("no forecast available")?;
+                    Ok(json!(horizon.balances))
                 }
                 _ => bail!("unexpected action"),
             }

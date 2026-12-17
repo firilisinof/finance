@@ -1,8 +1,32 @@
+mod telegram;
+
 use crate::{Settings, Store};
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Months, NaiveDate};
 use finance::{budget, sheets};
-use serde_json::{Value, json};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Serialize)]
+pub struct Forecast {
+    label: &'static str,
+    until: NaiveDate,
+    pub balances: Vec<budget::Outlook>,
+}
+
+#[derive(Serialize)]
+pub struct Daily {
+    date: NaiveDate,
+    summary: String,
+    provisional: usize,
+    pub review: BTreeSet<budget::Review>,
+    added: usize,
+    updated: usize,
+    applied: bool,
+    pub forecasts: Vec<Forecast>,
+    #[serde(skip)]
+    notes: Vec<Note>,
+}
 
 fn horizons(
     today: NaiveDate,
@@ -27,15 +51,43 @@ fn amount(n: i64) -> String {
     format!("{}{}.{:02}", if n < 0 { "-" } else { "" }, v / 100, v % 100)
 }
 
-fn financing_note(rule: &budget::Reviewed, today: NaiveDate) -> Option<String> {
-    let (currency, due, principal) = rule.financing()?;
-    (due <= today).then(|| format!(
-        "\n{currency} {} financed on the {due} statement. Forecast excludes any installments and fees missing from later bills or estimates.",
-        amount(principal)
-    ))
+enum Note {
+    Expected(String),
+    Financed {
+        currency: String,
+        due: NaiveDate,
+        principal: i64,
+    },
 }
 
-pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) -> Result<Value> {
+impl Note {
+    fn plain(&self) -> String {
+        match self {
+            Self::Expected(name) => {
+                format!("{name} expected balance may include pending activity.")
+            }
+            Self::Financed {
+                currency,
+                due,
+                principal,
+            } => format!(
+                "{currency} {} financed on the {due} statement. Forecast excludes any installments and fees missing from later bills or estimates.",
+                amount(*principal)
+            ),
+        }
+    }
+}
+
+fn financing_note(rule: &budget::Reviewed, today: NaiveDate) -> Option<Note> {
+    let (currency, due, principal) = rule.financing()?;
+    (due <= today).then(|| Note::Financed {
+        currency: currency.to_owned(),
+        due,
+        principal,
+    })
+}
+
+pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) -> Result<Daily> {
     let sheet = conf
         .sheets
         .as_ref()
@@ -61,7 +113,7 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
     let history = store.history()?;
     let mut changes = vec![];
     // each month repeats the card checks, while distinct records stay distinct
-    let mut reviews = std::collections::BTreeSet::new();
+    let mut reviews = BTreeSet::new();
     let mut planned = vec![];
     if let Some(cash) = &conf.budget.sheet_cash {
         // include only confirmed history before the first reconciliation month
@@ -123,6 +175,7 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
     });
     let mut summary = format!("Finance {today}");
     let mut forecasts = Vec::new();
+    let mut notes = Vec::new();
     let approved = apply && reviews.is_empty();
     if reviews.is_empty() {
         summary.push_str(&format!(
@@ -149,9 +202,13 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
                     .collect::<Vec<_>>()
                     .join(" / ")
             ));
-            forecasts.push(json!({"label":label,"until":date,"balances":values}));
+            forecasts.push(Forecast {
+                label,
+                until: date,
+                balances: values,
+            });
         }
-        let expected: std::collections::BTreeSet<_> = snapshot
+        let expected: BTreeSet<_> = snapshot
             .accounts
             .iter()
             .filter(|a| a.expected_balance && !conf.budget.exclude_accounts.contains(&a.id))
@@ -164,14 +221,16 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
             } else {
                 "Bank"
             };
-            summary.push_str(&format!(
-                "\n{name} expected balance may include pending activity."
-            ));
+            notes.push(Note::Expected(name.to_owned()));
         }
         for rule in &conf.budget.reviewed {
             if let Some(note) = financing_note(rule, today) {
-                summary.push_str(&note);
+                notes.push(note);
             }
+        }
+        for note in &notes {
+            summary.push('\n');
+            summary.push_str(&note.plain());
         }
         if approved {
             for (before, plan) in changes {
@@ -190,9 +249,17 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
             "\nReview transactions without a bank reference ({provisional})."
         ));
     }
-    Ok(
-        json!({"date":today,"summary":summary,"provisional":provisional,"review":reviews,"added":added,"updated":updated,"applied":approved,"forecasts":forecasts}),
-    )
+    Ok(Daily {
+        date: today,
+        summary,
+        provisional,
+        review: reviews,
+        added,
+        updated,
+        applied: approved,
+        forecasts,
+        notes,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -213,8 +280,8 @@ mod tests {
         )
         .unwrap();
         let due = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        assert_eq!(financing_note(&reviewed, due.pred_opt().unwrap()), None);
-        let note = financing_note(&reviewed, due).unwrap();
+        assert!(financing_note(&reviewed, due.pred_opt().unwrap()).is_none());
+        let note = financing_note(&reviewed, due).unwrap().plain();
         assert!(note.contains("EUR 19.00 financed") && note.contains("installments and fees"));
     }
 
