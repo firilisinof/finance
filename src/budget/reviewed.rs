@@ -1,4 +1,4 @@
-use super::{Budget, Kind, Plan, Row, Snapshot};
+use super::{Budget, Kind, Plan, Reason, Review, Row, Snapshot};
 use chrono::NaiveDate;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -101,8 +101,11 @@ pub(super) fn resolve<'a>(
                 let sent = rule.amount.checked_neg().and_then(|n| verify(debit, n));
                 let received = verify(credit, rule.amount);
                 if debit.account == credit.account || sent.is_none() || received.is_none() {
-                    p.review
-                        .push(format!("{} reviewed transfer no longer matches", rule.date));
+                    p.review.push(Review::rule(
+                        Reason::ReviewedTransferMismatch,
+                        rule.date,
+                        &rule.currency,
+                    ));
                 }
             }
             Action::FinancedBill {
@@ -150,8 +153,10 @@ pub(super) fn resolve<'a>(
                 {
                     p.matched.push(e.clone());
                 } else {
-                    p.review.push(format!(
-                        "{due} financed statement or payment needs verification"
+                    p.review.push(Review::rule(
+                        Reason::FinancedBillMismatch,
+                        *due,
+                        &rule.currency,
                     ));
                 }
             }
@@ -183,8 +188,11 @@ pub(super) fn resolve<'a>(
                     }
                 }
                 if conflict {
-                    p.review
-                        .push(format!("{} reviewed credits no longer match", rule.date));
+                    p.review.push(Review::rule(
+                        Reason::ReviewedReceiptsMismatch,
+                        rule.date,
+                        &rule.currency,
+                    ));
                     continue;
                 }
                 for receipt in receipts {

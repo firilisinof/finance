@@ -60,6 +60,7 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
     let snapshot = store.read()?;
     let history = store.history()?;
     let mut changes = vec![];
+    // each month repeats the card checks, while distinct records stay distinct
     let mut reviews = std::collections::BTreeSet::new();
     let mut planned = vec![];
     if let Some(cash) = &conf.budget.sheet_cash {
