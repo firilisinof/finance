@@ -329,25 +329,18 @@ fn run(cli: &Cli) -> Result<Value> {
                     )
                 }
                 Action::Forecast { until } => {
+                    let mut scenario = conf;
+                    scenario.planning_end = Some(until);
+                    let mut preview = report::daily(&scenario, &mut store, today, false)?;
                     ensure!(
-                        (0..=3660).contains(&(until - today).num_days()),
-                        "forecast must end within ten years"
+                        preview["review"] == json!([]),
+                        "forecast withheld, inspect finance daily --json for conflicts"
                     );
-                    let mut date = today.with_day(1).unwrap();
-                    let mut rows = Vec::new();
-                    while date <= until {
-                        rows.extend(sheets::read(sheet, date)?.rows);
-                        date = date
-                            .checked_add_months(Months::new(1))
-                            .context("invalid month")?;
-                    }
-                    Ok(json!(budget::forecast(
-                        &s,
-                        &rows,
-                        &conf.budget,
-                        today,
-                        until
-                    )?))
+                    let horizon = preview["forecasts"]
+                        .as_array_mut()
+                        .and_then(|v| v.last_mut())
+                        .context("no forecast available")?;
+                    Ok(horizon["balances"].take())
                 }
                 _ => bail!("unexpected action"),
             }

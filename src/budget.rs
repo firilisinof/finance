@@ -87,10 +87,11 @@ pub fn forecast(
             let (mut closing, mut lowest, mut low_date) = (current, current, today);
             for date in today.iter_days().take_while(|d| *d <= until) {
                 closing = sum(closing, -daily)?;
-                for row in rows
-                    .iter()
-                    .filter(|r| r.estimated && r.currency == currency && r.date == date)
-                {
+                for row in rows.iter().filter(|r| {
+                    r.estimated
+                        && r.currency == currency
+                        && (r.date == date || (date == today && r.date < today && r.amount < 0))
+                }) {
                     closing = sum(closing, row.amount)?;
                 }
                 if closing < lowest {
@@ -531,4 +532,32 @@ mod coverage {
         assert_eq!(p.review.len(), 1);
         assert!(p.rows.is_empty());
     }
+}
+
+#[test]
+fn overdue_unpaid_expense_must_not_inflate_spending_room() -> Result<()> {
+    let mut b = Budget::default();
+    b.cash.insert("EUR".into(), 10_000);
+    let date: NaiveDate = "2026-03-14".parse()?;
+    let overdue = Row {
+        date,
+        amount: -3600,
+        description: "Unpaid".into(),
+        currency: "EUR".into(),
+        estimated: true,
+    };
+    let past_income = Row {
+        amount: 9999,
+        ..overdue.clone()
+    };
+    let later = date.succ_opt().unwrap();
+    let result = forecast(
+        &Snapshot::default(),
+        &[overdue, past_income],
+        &b,
+        later,
+        later,
+    )?;
+    assert_eq!(result[0].remaining, 6400);
+    Ok(())
 }

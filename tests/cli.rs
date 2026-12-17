@@ -195,3 +195,51 @@ fn no_unattended_authorization_or_delivery_on_empty_settings() {
     let out = s.run(&["daily", "--notify"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing Telegram"));
 }
+
+#[cfg(unix)]
+#[test]
+fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
+    use chrono::{Datelike, Local};
+    let s = Sandbox::new();
+    fake_sheet(&s);
+    let dir = s.0.path();
+    let now = Local::now().date_naive();
+    let name = [
+        "Janeiro",
+        "Fevereiro",
+        "Março",
+        "Abril",
+        "Maio",
+        "Junho",
+        "Julho",
+        "Agosto",
+        "Setembro",
+        "Outubro",
+        "Novembro",
+        "Dezembro",
+    ][now.month0() as usize];
+    let path = dir.join("fake-gog");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("Março 2026", &format!("{name} {}", now.year())),
+    )
+    .unwrap();
+    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"test","balance":30000,"currency":"EUR"},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
+    fs::write(dir.join("example.json"), data.to_string()).unwrap();
+    let config = dir.join("finance.toml");
+    let full = format!(
+        "{}\n[budget.card_labels]\ncard='Fatura'\n",
+        fs::read_to_string(&config).unwrap()
+    );
+    fs::write(config, full).unwrap();
+    s.json(&["sync"]);
+    let report = s.json(&["daily"]);
+    assert_eq!(report["forecasts"][0]["balances"][0]["remaining"], 23000);
+    assert_eq!(
+        s.json(&["forecast", "--until", &now.to_string()])[0]["remaining"],
+        23000
+    );
+    assert!(!dir.join("batch").exists());
+}
