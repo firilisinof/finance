@@ -158,39 +158,35 @@ fn card_bills(
             "ambiguous Pluggy statement month"
         );
     }
-    // use the issuer's current total, which includes charges outside the requested window
-    if let Some(value) = raw["creditData"]["balanceDueDate"].as_str() {
-        let due = date(value)?;
-        let start = due.with_day(1).unwrap();
-        if card.balance > 0 {
-            bills.entry(start).or_insert(Bill {
-                account: card.id.clone(),
-                due,
-                amount: card.balance,
-                closed: false,
-            });
+    // open finance card balances are used credit limits, not invoice totals
+    let Some(value) = raw["creditData"]["balanceDueDate"].as_str() else {
+        return Ok(bills.into_values().collect());
+    };
+    let due = date(value)?;
+    let start = due.with_day(1).unwrap();
+    // a charge with no cycle could change any of the provisional totals
+    if entries.iter().any(|e| e.pending && e.bill_month.is_none()) {
+        return Ok(bills.into_values().collect());
+    }
+    for e in entries.iter().filter(|e| e.pending) {
+        let month = e.bill_month.as_deref().context("missing card cycle")?;
+        let cycle: NaiveDate = format!("{month}-01").parse()?;
+        if cycle < start {
+            continue;
         }
-        // only project later installments for which the issuer provided a cycle
-        for e in entries.iter().filter(|e| e.pending) {
-            let Some(month) = &e.bill_month else { continue };
-            let cycle: NaiveDate = format!("{month}-01").parse()?;
-            if cycle <= start {
-                continue;
-            }
-            let days = (cycle
-                .checked_add_months(Months::new(1))
-                .context("invalid cycle")?
-                - cycle)
-                .num_days() as u32;
-            let bill = bills.entry(cycle).or_insert_with(|| Bill {
-                account: card.id.clone(),
-                due: cycle.with_day(due.day().min(days)).unwrap(),
-                amount: 0,
-                closed: false,
-            });
-            if !bill.closed {
-                bill.amount = bill.amount.checked_sub(e.amount).context("bill overflow")?;
-            }
+        let days = (cycle
+            .checked_add_months(Months::new(1))
+            .context("invalid cycle")?
+            - cycle)
+            .num_days() as u32;
+        let bill = bills.entry(cycle).or_insert_with(|| Bill {
+            account: card.id.clone(),
+            due: cycle.with_day(due.day().min(days)).unwrap(),
+            amount: 0,
+            closed: false,
+        });
+        if !bill.closed {
+            bill.amount = bill.amount.checked_sub(e.amount).context("bill overflow")?;
         }
     }
     Ok(bills
@@ -246,10 +242,13 @@ fn pages(api: &mut impl Api, query: &str) -> Result<Vec<Value>> {
     anyhow::bail!("too many Pluggy pages")
 }
 
-fn transactions(api: &mut impl Api, id: &str, since: NaiveDate) -> Result<Vec<Value>> {
+fn transactions(api: &mut impl Api, id: &str, since: Option<NaiveDate>) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut query = format!("?accountId={id}&dateFrom={since}");
+    let mut query = format!("?accountId={id}");
+    if let Some(date) = since {
+        query.push_str(&format!("&dateFrom={date}"));
+    }
     for _ in 0..1000 {
         ensure!(seen.insert(query.clone()), "repeated Pluggy cursor");
         let mut page = api.get(&format!("/v2/transactions{query}"))?;
@@ -312,10 +311,14 @@ fn collect(
             let account = account(alias, &raw)?;
             let mut ids = BTreeSet::new();
             let mut entries = Vec::new();
-            for entry in transactions(api, id, since)? {
+            // earlier installments may still affect the current bill
+            let cutoff = (account.kind == Kind::Bank).then_some(since);
+            for entry in transactions(api, id, cutoff)? {
                 let entry = transaction(&account, &entry)?;
                 ensure!(ids.insert(entry.id.clone()), "duplicate Pluggy transaction");
-                entries.push(entry);
+                if entry.pending || entry.date >= since {
+                    entries.push(entry);
+                }
             }
             if account.kind == Kind::Card {
                 let closed = pages(api, &format!("/bills?accountId={id}"))?;

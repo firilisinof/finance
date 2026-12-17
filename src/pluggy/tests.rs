@@ -107,14 +107,29 @@ fn invoices_use_exact_totals_and_keep_pending_charges_separate() {
 }
 
 #[test]
-fn missing_forecast_uses_only_the_reported_current_invoice() {
+fn used_credit_limit_never_substitutes_for_card_invoice() {
     let mut raw = account_json();
+    raw["balance"] = json!(9876.54);
     let card = account("sample", &raw).unwrap();
-    let bills = card_bills(&card, &raw, &[], &[]).unwrap();
-    assert_eq!(bills[0].amount, 5234);
-    assert!(!bills[0].closed);
-    raw["creditData"] = json!(null);
+    let charge = transaction(&card, &purchase()).unwrap();
+    let mut installment = charge.clone();
+    installment.id = "next".into();
+    installment.bill_month = Some("2026-04".into());
+    let bills = card_bills(&card, &raw, &[charge.clone(), installment.clone()], &[]).unwrap();
+    assert_eq!(
+        bills.iter().map(|b| b.amount).collect::<Vec<_>>(),
+        vec![4255, 4255]
+    );
+    assert!(bills.iter().all(|bill| !bill.closed));
     assert!(card_bills(&card, &raw, &[], &[]).unwrap().is_empty());
+    installment.bill_month = None;
+    assert!(
+        card_bills(&card, &raw, &[charge.clone(), installment], &[])
+            .unwrap()
+            .is_empty()
+    );
+    raw["creditData"] = json!(null);
+    assert!(card_bills(&card, &raw, &[charge], &[]).unwrap().is_empty());
 }
 
 use std::collections::VecDeque;
@@ -145,7 +160,7 @@ fn follows_provider_cursor_and_checks_all_accounts() {
             json!({"page":2,"totalPages":2,"results":[bank]}),
         ),
         (
-            "/v2/transactions?accountId=a1&dateFrom=2026-02-01",
+            "/v2/transactions?accountId=a1",
             json!({"results":[purchase()],"next":"?accountId=a1&after=abc%3D"}),
         ),
         (
@@ -191,7 +206,7 @@ fn rejects_broken_or_foreign_cursors() {
             ),
             ("/v2/transactions?accountId=a1&after=abc", reply),
         ]));
-        assert!(transactions(&mut api, "a1", "2026-02-01".parse().unwrap()).is_err());
+        assert!(transactions(&mut api, "a1", Some("2026-02-01".parse().unwrap())).is_err());
     }
 }
 
