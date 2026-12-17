@@ -304,3 +304,38 @@ fn fails_if_gog_reports_success_without_updating_values() {
     assert!(apply(&fake.config, &original, &after).is_err());
     assert!(fake.root.path().join("batch").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn catches_lost_formula_or_helper_despite_matching_amounts() {
+    for cell in [4, 6] {
+        let fake = FakeGog::new();
+        let original = read(&fake.config, date()).unwrap();
+        let mut after = original.rows.clone();
+        let mut added = extra();
+        added.date = date();
+        after.push(added);
+        let mut updated = grid();
+        updated[4] = json!([
+            46357,
+            "=HYPERLINK(1)",
+            "Despesa",
+            "Confirmado",
+            9.02,
+            "BRL",
+            "=A1",
+            "=A1"
+        ]);
+        updated[3][cell] = if cell == 4 { json!(3.9) } else { json!("=2") };
+        fake.write("after", updated);
+        assert!(apply(&fake.config, &original, &after).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_malformed_payload() {
+    let fake = FakeGog::new();
+    std::fs::write(fake.root.path().join("grid"), "[]").unwrap();
+    assert!(read(&fake.config, date()).is_err());
+}

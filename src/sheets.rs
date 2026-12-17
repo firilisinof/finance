@@ -1,8 +1,12 @@
 //! Google Sheets transport for a manually curated monthly ledger.
 
-use chrono::NaiveDate;
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
@@ -29,10 +33,6 @@ fn default_gog() -> PathBuf {
 
 #[cfg(test)]
 mod tests;
-
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Tab {
@@ -86,7 +86,6 @@ fn tabs(metadata: &Value) -> Result<BTreeMap<NaiveDate, Tab>> {
     Ok(result)
 }
 
-use chrono::{Datelike, Days};
 fn epoch() -> NaiveDate {
     NaiveDate::from_ymd_opt(1899, 12, 30).unwrap()
 }
@@ -135,8 +134,6 @@ fn decode(month: NaiveDate, row: &Value) -> Result<Row> {
         estimated,
     })
 }
-
-use serde_json::json;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Month {
@@ -348,8 +345,6 @@ fn spreadsheet_id(url: &str) -> Result<&str> {
         .context("invalid Google Sheets URL in configured file")
 }
 
-use std::process::{Command, Stdio};
-
 impl Config {
     fn book(&self) -> Result<String> {
         let url = std::fs::read_to_string(&self.url_file)
@@ -408,7 +403,10 @@ pub fn read(config: &Config, month: NaiveDate) -> Result<Month> {
             &book,
             &[&format!("'{}'!{range}", tab.title), "--render", render],
         )?;
-        Ok(result["values"].take())
+        result
+            .get_mut("values")
+            .map(Value::take)
+            .context("missing values in gog response")
     };
     let grid = get("A10:H", "FORMULA")?;
     let calculated = if grid.as_array().is_some_and(|rows| {
@@ -426,6 +424,26 @@ pub fn read(config: &Config, month: NaiveDate) -> Result<Month> {
 /// Check a proposed month without writing and return the number of row edits.
 pub fn validate(before: &Month, after: &[Row]) -> Result<usize> {
     Ok(changes(before, after)?.len())
+}
+
+fn protected_cells_match(before: &Month, after: &Month, batch: &[Value]) -> bool {
+    let source = before.grid.as_array().unwrap();
+    let actual = after.grid.as_array().unwrap();
+    if source.len() != actual.len() || source[..3] != actual[..3] {
+        return false;
+    }
+    // replay only the formula fields of the typed batch to verify the new positions
+    let mut formulas: Vec<_> = source.iter().map(|r| r[4].as_str()).collect();
+    for req in batch {
+        let update = &req["updateCells"];
+        let pos = update["start"]["rowIndex"].as_u64().unwrap() as usize - 9;
+        formulas[pos] = update["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"].as_str();
+    }
+    (3..source.len()).all(|i| {
+        actual[i][4].as_str().filter(|s| !s.is_empty()) == formulas[i].filter(|s| !s.is_empty())
+            && source[i][6] == actual[i][6]
+            && source[i][7] == actual[i][7]
+    })
 }
 
 /// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
@@ -464,7 +482,8 @@ pub fn apply(config: &Config, before: &Month, after: &[Row]) -> Result<()> {
     ensure!(
         verified.book == before.book
             && verified.tab == before.tab
-            && verified.rows == sorted(after),
+            && verified.rows == sorted(after)
+            && protected_cells_match(before, &verified, &batch),
         "sheet values differ after batch, inspect the month before retrying"
     );
     Ok(())
