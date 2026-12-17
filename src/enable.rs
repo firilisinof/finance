@@ -112,6 +112,94 @@ fn booked(account: &Account, tx: &Value) -> Result<Option<Entry>> {
     }))
 }
 
+use crate::Snapshot;
+use chrono::{DateTime, Utc};
+
+use std::collections::HashSet;
+
+fn identifier(id: &str) -> Result<&str> {
+    ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid Enable Banking identifier"
+    );
+    Ok(id)
+}
+
+fn collect(
+    sessions: &[String],
+    since: NaiveDate,
+    now: DateTime<Utc>,
+    mut get: impl FnMut(&str, &[(&str, &str)]) -> Result<Value>,
+) -> Result<Snapshot> {
+    ensure!(!sessions.is_empty(), "configure an Enable Banking session");
+    let mut snapshot = Snapshot::default();
+    let mut account_ids = HashSet::new();
+    for sid in sessions {
+        let session = get(&format!("/sessions/{}", identifier(sid)?), &[])?;
+        let until = field(&session["access"], "valid_until")?.parse::<DateTime<Utc>>()?;
+        ensure!(
+            session["status"] == "AUTHORIZED" && until > now,
+            "renew Enable Banking consent"
+        );
+        let bank = field(&session["aspsp"], "name")?;
+        let refs = list(&session, "accounts_data")?;
+        let mut uids: HashSet<_> = list(&session, "accounts")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        ensure!(
+            !refs.is_empty()
+                && refs.len() == uids.len()
+                && uids.len() == list(&session, "accounts")?.len(),
+            "incomplete Enable Banking account list"
+        );
+        for item in refs {
+            let uid = identifier(field(item, "uid")?)?;
+            ensure!(uids.remove(uid), "inconsistent Enable Banking account IDs");
+            let hash = field(item, "identification_hash")?;
+            let a = account(bank, hash, &get(&format!("/accounts/{uid}/balances"), &[])?)?;
+            ensure!(
+                account_ids.insert(a.id.clone()),
+                "duplicate Enable Banking account"
+            );
+            let path = format!("/accounts/{uid}/transactions");
+            let from = since.to_string();
+            let mut cursor: Option<String> = None;
+            let mut seen = HashSet::new();
+            let mut ids = HashSet::new();
+            loop {
+                let mut query = vec![("date_from", from.as_str()), ("transaction_status", "BOOK")];
+                if let Some(key) = cursor.as_deref() {
+                    query.push(("continuation_key", key));
+                }
+                let page = get(&path, &query)?;
+                for tx in list(&page, "transactions")? {
+                    if let Some(entry) = booked(&a, tx)? {
+                        ensure!(
+                            ids.insert(entry.id.clone()),
+                            "duplicate Enable Banking entry reference"
+                        );
+                        if entry.date >= since {
+                            snapshot.entries.push(entry);
+                        }
+                    }
+                }
+                if page["continuation_key"].is_null() {
+                    break;
+                }
+                let key = field(&page, "continuation_key")?;
+                ensure!(
+                    seen.len() < 1000 && seen.insert(key.to_owned()),
+                    "Enable Banking pagination did not converge"
+                );
+                cursor = Some(key.to_owned());
+            }
+            snapshot.accounts.push(a);
+        }
+    }
+    Ok(snapshot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +267,74 @@ mod tests {
         assert!(booked(&a, &tx).is_err());
         tx["status"] = json!("PDNG");
         assert_eq!(booked(&a, &tx).unwrap(), None);
+    }
+
+    fn session() -> Value {
+        json!({"status":"AUTHORIZED","access":{"valid_until":"2026-04-04T00:00:00Z"},
+               "aspsp":{"name":"Example"},"accounts":["temp"],"accounts_data":[{"uid":"temp","identification_hash":"stable"}]})
+    }
+
+    fn import(session: Value, first: Value, last: Value) -> Result<Snapshot> {
+        let since = "2026-03-01".parse().unwrap();
+        let now = "2026-03-05T00:00:00Z".parse().unwrap();
+        let mut pages = [first, last].into_iter();
+        collect(&["session".into()], since, now, |path, query| match path {
+            "/sessions/session" => Ok(session.clone()),
+            "/accounts/temp/balances" => Ok(balances()),
+            "/accounts/temp/transactions" => {
+                assert!(query.contains(&("transaction_status", "BOOK")));
+                assert!(query.contains(&("date_from", "2026-03-01")));
+                assert_eq!(
+                    query.contains(&("continuation_key", "page2")),
+                    pages.len() == 1
+                );
+                Ok(pages.next().expect("unexpected page"))
+            }
+            _ => panic!("unexpected request"),
+        })
+    }
+
+    #[test]
+    fn follows_cursor_and_keeps_stable_account() {
+        let mut next = debit();
+        next["entry_reference"] = json!("entry2");
+        let s = import(
+            session(),
+            json!({"transactions":[debit()],"continuation_key":"page2"}),
+            json!({"transactions":[next],"continuation_key":null}),
+        )
+        .unwrap();
+        assert_eq!(s.accounts.len(), 1);
+        assert_eq!(s.entries.len(), 2);
+        assert_eq!(s.entries[1].account, "enable:stable:EUR");
+    }
+
+    #[test]
+    fn expired_revoked_and_incomplete_sessions_fail() {
+        let mut s = session();
+        for (ptr, val) in [
+            ("/access/valid_until", json!("2026-03-04T00:00:00Z")),
+            ("/status", json!("REVOKED")),
+            ("/accounts_data", json!([])),
+            ("/accounts_data/0/uid", json!("other")),
+        ] {
+            *s.pointer_mut(ptr).unwrap() = val;
+            assert!(import(s, json!({"transactions":[]}), Value::Null).is_err());
+            s = session();
+        }
+    }
+
+    #[test]
+    fn duplicate_entries_and_cursor_loops_fail() {
+        let page = json!({"transactions":[debit()],"continuation_key":"page2"});
+        assert!(import(session(), page.clone(), json!({"transactions":[debit()]})).is_err());
+        assert!(
+            import(
+                session(),
+                page,
+                json!({"transactions":[],"continuation_key":"page2"})
+            )
+            .is_err()
+        );
     }
 }
