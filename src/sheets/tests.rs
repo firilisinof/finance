@@ -1,0 +1,348 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn selects_only_monthly_tabs_and_sorts_by_date() {
+    let metadata = json!({"sheets":[
+        {"properties":{"title":"Março 2027","sheetId":12}},
+        {"properties":{"title":"Visão Geral","sheetId":0}},
+        {"properties":{"title":"Dezembro 2026","sheetId":25}}
+    ]});
+    let months = tabs(&metadata).unwrap();
+    assert_eq!(months.len(), 2);
+    assert_eq!(
+        months.first_key_value().unwrap().0.to_string(),
+        "2026-12-01"
+    );
+    assert_eq!(months.last_key_value().unwrap().1.id, 12);
+}
+
+fn date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+}
+
+#[test]
+fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
+    let mut input = json!([46357, "Grocery", "Despesa", "Confirmado", 3.13, "EUR"]);
+    let expense = decode(date(), &input).unwrap();
+    assert_eq!(
+        expense,
+        Row {
+            date: date(),
+            description: "Grocery".into(),
+            amount: -313,
+            currency: "EUR".into(),
+            estimated: false
+        }
+    );
+    input[2] = json!("Receita");
+    input[3] = json!("Estimado");
+    input[5] = json!("BRL");
+    let income = decode(date(), &input).unwrap();
+    assert!(income.estimated);
+    assert_eq!(income.amount, 313);
+    assert_eq!(income.currency, "BRL");
+    for (column, bad) in [
+        (0, json!(46356)),
+        (0, json!(46357.5)),
+        (1, json!("")),
+        (2, json!("refund")),
+        (3, json!("pending")),
+        (4, json!(0.505)),
+        (4, json!("3.13")),
+        (4, json!(-1)),
+        (5, json!("USD")),
+    ] {
+        let mut row = input.clone();
+        row[column] = bad;
+        assert!(decode(date(), &row).is_err());
+    }
+}
+
+fn grid() -> Value {
+    json!([
+        [
+            "Data",
+            "Descrição",
+            "Tipo",
+            "Situação",
+            "Valor",
+            "Moeda",
+            "BRL",
+            "EUR"
+        ],
+        [null, "carry A", null, null, "=A1", "BRL"],
+        [null, "carry B", null, null, "=B1", "EUR"],
+        [
+            46357, "Food", "Despesa", "Estimado", "=5-1.10", "EUR", "=A1", "=A1"
+        ],
+        ["", "", "", "", "", "", "=A1", "=A1"]
+    ])
+}
+fn sample(values: Value) -> Result<Month> {
+    parse(
+        "synthetic".into(),
+        Tab {
+            id: 25,
+            title: "Dezembro 2026".into(),
+        },
+        date(),
+        values,
+        Some(&json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]])),
+    )
+}
+
+#[test]
+fn accepts_bounded_grid_and_retains_manual_formula() {
+    let month = sample(grid()).unwrap();
+    assert_eq!(month.rows.len(), 1);
+    assert_eq!(month.rows[0].amount, -390);
+    assert_eq!(month.grid[3][4], "=5-1.10");
+    for (r, c, bad) in [
+        (0, 1, json!("NO")),
+        (4, 7, json!("")),
+        (3, 4, json!("=A1")),
+        (4, 1, json!("orphan")),
+        (3, 1, json!("other")),
+    ] {
+        let mut raw = grid();
+        raw[r][c] = bad;
+        assert!(sample(raw).is_err());
+    }
+}
+
+fn extra() -> Row {
+    Row {
+        date: date().succ_opt().unwrap(),
+        description: "=HYPERLINK(1)".into(),
+        amount: -902,
+        currency: "BRL".into(),
+        estimated: false,
+    }
+}
+
+#[test]
+fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
+    let month = sample(grid()).unwrap();
+    assert!(changes(&month, &month.rows).unwrap().is_empty());
+    let mut rows = month.rows.clone();
+    rows.push(extra());
+    let batch = changes(&month, &rows).unwrap();
+    assert_eq!(batch.len(), 2);
+    let insert = &batch[0]["updateCells"];
+    assert_eq!(
+        insert["start"],
+        json!({"sheetId":25,"rowIndex":12,"columnIndex":0})
+    );
+    assert_eq!(insert["fields"], "userEnteredValue");
+    let cells = &insert["rows"][0]["values"];
+    assert_eq!(cells.as_array().unwrap().len(), 6);
+    assert_eq!(
+        cells[1]["userEnteredValue"],
+        json!({"stringValue":"=HYPERLINK(1)"})
+    );
+    assert_eq!(cells[4]["userEnteredValue"]["numberValue"], json!(9.02));
+    assert_eq!(
+        batch[1]["updateCells"]["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"],
+        "=5-1.10"
+    );
+    rows.push(extra());
+    assert!(changes(&month, &rows).is_err());
+    rows.truncate(1);
+    rows[0].amount -= 20;
+    assert!(changes(&month, &rows).is_err());
+    assert!(changes(&month, &[]).is_err());
+}
+
+#[test]
+fn does_not_overwrite_manual_confirmations_or_rename_estimates() {
+    let mut source = grid();
+    source[3][4] = json!(2);
+    let m = sample(source.clone()).unwrap();
+    let mut rows = m.rows.clone();
+    rows[0].estimated = false;
+    rows[0].amount = -301;
+    assert_eq!(changes(&m, &rows).unwrap().len(), 1);
+    rows[0].description = "Different".into();
+    assert!(changes(&m, &rows).is_err());
+    source[3][3] = json!("Confirmado");
+    assert!(changes(&sample(source).unwrap(), &rows).is_err());
+}
+
+#[test]
+fn url_file_accepts_only_sheet_links() {
+    assert_eq!(
+        spreadsheet_id("https://docs.google.com/spreadsheets/d/book_01-A/edit#gid=11\n").unwrap(),
+        "book_01-A"
+    );
+    for invalid in [
+        "",
+        "http://docs.google.com/spreadsheets/d/a",
+        "https://evil/d/a",
+        "https://docs.google.com/spreadsheets/d/-flag",
+        "https://docs.google.com/spreadsheets/d/",
+    ] {
+        assert!(spreadsheet_id(invalid).is_err());
+    }
+}
+
+#[cfg(unix)]
+struct FakeGog {
+    root: tempfile::TempDir,
+    config: Config,
+}
+
+#[cfg(unix)]
+impl FakeGog {
+    fn new() -> Self {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            gog: root.path().join("gog"),
+            account: "person@example.invalid".into(),
+            url_file: root.path().join("url"),
+        };
+        fs::write(
+            &config.url_file,
+            "https://docs.google.com/spreadsheets/d/synthetic/edit",
+        )
+        .unwrap();
+        fs::write(
+            &config.gog,
+            r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+test "$1" = sheets
+test "$3" = synthetic
+case "$*" in *"--account person@example.invalid"*"--no-input"*"--json"*) ;; *) exit 20;; esac
+case "$2" in
+metadata) echo '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":25}}]}' ;;
+get)
+    if [ -f fail ]; then echo 'private detail' >&2; exit 1; fi
+    case "$4" in
+    "'Dezembro 2026'!A10:H") cat grid ;;
+    "'Dezembro 2026'!A13:F") cat values ;;
+    *) exit 3 ;;
+    esac ;;
+batch-request)
+    case "$*" in *"--requests-json=@-"*"--force"*) ;; *) exit 22;; esac
+    cat > batch
+    if [ -f after ]; then cp after grid; fi
+    echo '{}' ;;
+*) exit 7;;
+esac"#,
+        )
+        .unwrap();
+        fs::set_permissions(&config.gog, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake = Self { root, config };
+        fake.write("grid", grid());
+        fake.write(
+            "values",
+            json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]]),
+        );
+        fake
+    }
+    fn write(&self, file: &str, values: Value) {
+        std::fs::write(
+            self.root.path().join(file),
+            json!({"values":values}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_a_single_month_from_gog_and_redacts_errors() {
+    let fake = FakeGog::new();
+    assert_eq!(list_months(&fake.config).unwrap(), [date()]);
+    let rows = read(&fake.config, date().succ_opt().unwrap()).unwrap().rows;
+    assert_eq!(rows[0].amount, -390);
+    fake.write("fail", json!(false));
+    let err = read(&fake.config, date()).err().unwrap();
+    assert!(!format!("{err:#}").contains("private detail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rechecks_before_apply_skips_retries_and_verifies_batch() {
+    let fake = FakeGog::new();
+    let mut raw = grid();
+    raw[3][4] = json!(2);
+    fake.write("grid", raw.clone());
+    let original = read(&fake.config, date()).unwrap();
+    let mut after = original.rows.clone();
+    after[0].estimated = false;
+    after[0].amount = -425;
+    let batch = fake.root.path().join("batch");
+
+    apply(&fake.config, &original, &original.rows).unwrap();
+    assert!(!batch.exists());
+
+    raw[3][1] = json!("my manual edit");
+    fake.write("grid", raw.clone());
+    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(!batch.exists());
+
+    raw[3][1] = json!("Food");
+    fake.write("grid", raw.clone());
+    raw[3][3] = json!("Confirmado");
+    raw[3][4] = json!(4.25);
+    fake.write("after", raw);
+    apply(&fake.config, &original, &after).unwrap();
+    let sent: Value = serde_json::from_slice(&std::fs::read(batch).unwrap()).unwrap();
+    assert_eq!(sent[0]["updateCells"]["start"]["rowIndex"], 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn fails_if_gog_reports_success_without_updating_values() {
+    let fake = FakeGog::new();
+    let original = read(&fake.config, date()).unwrap();
+    let mut after = original.rows.clone();
+    after.push(extra());
+    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(fake.root.path().join("batch").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn catches_lost_formula_or_helper_despite_matching_amounts() {
+    for cell in [4, 6] {
+        let fake = FakeGog::new();
+        let original = read(&fake.config, date()).unwrap();
+        let mut after = original.rows.clone();
+        let mut added = extra();
+        added.date = date();
+        after.push(added);
+        let mut updated = grid();
+        updated[4] = json!([
+            46357,
+            "=HYPERLINK(1)",
+            "Despesa",
+            "Confirmado",
+            9.02,
+            "BRL",
+            "=A1",
+            "=A1"
+        ]);
+        updated[3][cell] = if cell == 4 { json!(3.9) } else { json!("=2") };
+        fake.write("after", updated);
+        assert!(apply(&fake.config, &original, &after).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_malformed_payload() {
+    let fake = FakeGog::new();
+    std::fs::write(fake.root.path().join("grid"), "[]").unwrap();
+    assert!(read(&fake.config, date()).is_err());
+}
+
+#[test]
+fn rejects_mutated_source_snapshot_without_panicking() {
+    let mut m = sample(grid()).unwrap();
+    m.rows.push(extra());
+    assert!(validate(&m, &m.rows[..1]).is_err());
+}
