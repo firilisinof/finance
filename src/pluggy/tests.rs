@@ -194,3 +194,38 @@ fn rejects_broken_or_foreign_cursors() {
         assert!(transactions(&mut api, "a1", "2026-02-01".parse().unwrap()).is_err());
     }
 }
+
+#[test]
+fn config_and_auth_keep_item_ids_and_secrets_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("credentials");
+    let config: Config = toml::from_str(&format!("credentials_file='{}'", file.display())).unwrap();
+    assert_eq!(config.max_age_hours, 48);
+    std::fs::write(
+        &file,
+        r#"{"clientId":"demo","clientSecret":"synthetic","items":{"example":"i1"}}"#,
+    )
+    .unwrap();
+    let credentials = config.load().unwrap();
+    assert_eq!(credentials.items["example"], "i1");
+    let request = credentials
+        .auth_request(&reqwest::blocking::Client::new())
+        .unwrap();
+    assert_eq!(request.url().as_str(), "https://api.pluggy.ai/auth");
+    let body: Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(body, json!({"clientId":"demo","clientSecret":"synthetic"}));
+    for items in [
+        json!({}),
+        json!({"demo":"i/1"}),
+        json!({"a":"i1","b":"i1"}),
+        json!({"":"id"}),
+    ] {
+        std::fs::write(
+            &file,
+            json!({"clientId":"demo","clientSecret":"synthetic","items":items}).to_string(),
+        )
+        .unwrap();
+        let err = config.load().err().unwrap();
+        assert!(!format!("{err:#}").contains("synthetic"));
+    }
+}

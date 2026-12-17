@@ -315,3 +315,114 @@ fn collect(
     }
     Ok(snapshot)
 }
+
+use reqwest::{
+    blocking::{Client, Request},
+    header::HeaderValue,
+};
+use serde::Deserialize;
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub credentials_file: PathBuf,
+    #[serde(default = "default_age")]
+    pub max_age_hours: u32,
+}
+
+fn default_age() -> u32 {
+    48
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Credentials {
+    client_id: String,
+    client_secret: String,
+    items: BTreeMap<String, String>,
+}
+
+impl Config {
+    fn load(&self) -> Result<Credentials> {
+        let bytes =
+            std::fs::read(&self.credentials_file).context("cannot read Pluggy credentials file")?;
+        let creds: Credentials = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid Pluggy credentials file"))?;
+        let mut unique = BTreeSet::new();
+        ensure!(
+            self.max_age_hours > 0
+                && !creds.client_id.trim().is_empty()
+                && !creds.client_secret.trim().is_empty()
+                && !creds.items.is_empty()
+                && creds
+                    .items
+                    .iter()
+                    .all(|(name, id)| valid_id(name) && valid_id(id) && unique.insert(id)),
+            "invalid Pluggy configuration, item aliases or duplicate IDs"
+        );
+        Ok(creds)
+    }
+}
+
+impl Credentials {
+    fn auth_request(&self, client: &Client) -> Result<Request> {
+        client
+            .post("https://api.pluggy.ai/auth")
+            .json(&serde_json::json!({"clientId":self.client_id,"clientSecret":self.client_secret}))
+            .build()
+            .map_err(|_| anyhow::anyhow!("invalid Pluggy auth request"))
+    }
+}
+
+struct Pluggy {
+    client: Client,
+    api_key: HeaderValue,
+}
+
+fn execute(client: &Client, request: Request) -> Result<Value> {
+    let response = client
+        .execute(request)
+        .map_err(|_| anyhow::anyhow!("Pluggy network request failed"))?;
+    ensure!(
+        response.status().is_success(),
+        "Pluggy HTTP error {}",
+        response.status().as_u16()
+    );
+    response
+        .json()
+        .map_err(|_| anyhow::anyhow!("invalid Pluggy response"))
+}
+
+impl Api for Pluggy {
+    fn get(&mut self, path: &str) -> Result<Value> {
+        let request = self
+            .client
+            .get(format!("https://api.pluggy.ai{path}"))
+            .header("X-API-KEY", self.api_key.clone())
+            .build()
+            .map_err(|_| anyhow::anyhow!("invalid Pluggy request"))?;
+        execute(&self.client, request)
+    }
+}
+
+/// Read a complete snapshot or fail without publishing a partial import.
+pub fn fetch(config: &Config, since: NaiveDate) -> Result<Snapshot> {
+    let credentials = config.load()?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("cannot initialize Pluggy client")?;
+    let auth = execute(&client, credentials.auth_request(&client)?)?;
+    let mut api_key =
+        HeaderValue::from_str(string(&auth, "apiKey")?).context("invalid Pluggy API key")?;
+    api_key.set_sensitive(true);
+    collect(
+        &mut Pluggy { client, api_key },
+        &credentials.items,
+        since,
+        Utc::now(),
+        config.max_age_hours,
+    )
+}
