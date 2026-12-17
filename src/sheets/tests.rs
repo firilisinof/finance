@@ -24,7 +24,7 @@ fn date() -> NaiveDate {
 #[test]
 fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
     let mut input = json!([46357, "Grocery", "Despesa", "Confirmado", 3.13, "EUR"]);
-    let expense = decode(date(), &input).unwrap();
+    let expense = decode(date(), &input, false).unwrap();
     assert_eq!(
         expense,
         Row {
@@ -38,7 +38,7 @@ fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
     input[2] = json!("Receita");
     input[3] = json!("Estimado");
     input[5] = json!("BRL");
-    let income = decode(date(), &input).unwrap();
+    let income = decode(date(), &input, false).unwrap();
     assert!(income.estimated);
     assert_eq!(income.amount, 313);
     assert_eq!(income.currency, "BRL");
@@ -55,7 +55,7 @@ fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
     ] {
         let mut row = input.clone();
         row[column] = bad;
-        assert!(decode(date(), &row).is_err());
+        assert!(decode(date(), &row, false).is_err());
     }
 }
 
@@ -345,4 +345,65 @@ fn rejects_mutated_source_snapshot_without_panicking() {
     let mut m = sample(grid()).unwrap();
     m.rows.push(extra());
     assert!(validate(&m, &m.rows[..1]).is_err());
+}
+
+#[test]
+fn moves_workday_estimates_only_with_fixed_date_arguments() {
+    for formula in [
+        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;5))*0,975",
+        r"=ARRAY_CONSTRAIN(ARRAYFORMULA(NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;7);{46358\46362})*0,975); 1; 1)",
+        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;7);DATE(2026;12;2))*0,975",
+    ] {
+        let mut raw = grid();
+        raw[3][4] = json!(formula);
+        let before = sample(raw).unwrap();
+        assert_eq!(before.rows[0].amount, -390);
+        let mut after = before.rows.clone();
+        after.push(extra());
+        let edits = changes(&before, &after).unwrap();
+        assert_eq!(
+            edits[1]["updateCells"]["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"],
+            formula
+        );
+    }
+    for formula in [
+        "=NETWORKDAYS(A13;DATE(2026;12;31))*2",
+        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;5);F1:F2)",
+        "=DATE1+3",
+        "=TODAY()",
+    ] {
+        let mut raw = grid();
+        raw[3][4] = json!(formula);
+        assert!(sample(raw).is_err());
+    }
+}
+
+#[test]
+fn accepts_only_tiny_decimal_noise_from_evaluated_formulas() {
+    for (number, valid) in [
+        (3.9000000000000004, true),
+        (3.8999999999999995, true),
+        (3.9001, false),
+        (3.895, false),
+    ] {
+        let calc = json!([[46357, "Food", "Despesa", "Estimado", number, "EUR"]]);
+        let result = parse(
+            "synthetic".into(),
+            Tab {
+                id: 25,
+                title: "Dezembro 2026".into(),
+            },
+            date(),
+            grid(),
+            Some(&calc),
+        );
+        if valid {
+            assert_eq!(result.unwrap().rows[0].amount, -390);
+        } else {
+            assert!(result.is_err());
+        }
+        let mut literal = grid();
+        literal[3][4] = json!(number);
+        assert!(sample(literal).is_err());
+    }
 }

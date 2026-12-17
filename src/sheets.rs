@@ -90,7 +90,26 @@ fn epoch() -> NaiveDate {
     NaiveDate::from_ymd_opt(1899, 12, 30).unwrap()
 }
 
-fn decode(month: NaiveDate, row: &Value) -> Result<Row> {
+// only fixed arithmetic or dates can be moved without rebasing cell references
+fn movable_formula(expr: &str) -> bool {
+    let compact = expr.replace(' ', "");
+    let scalar = compact
+        .strip_prefix("ARRAY_CONSTRAIN(ARRAYFORMULA(")
+        .and_then(|v| v.strip_suffix(");1;1)"))
+        .unwrap_or(&compact);
+    if let Some(args) = scalar.strip_prefix("NETWORKDAYS(") {
+        return args
+            .replace("DATE(", "(")
+            .bytes()
+            .all(|b| b.is_ascii_digit() || br"+-*/().,%;{}\".contains(&b));
+    }
+    !scalar.is_empty()
+        && scalar
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"+-*/().,%".contains(&b))
+}
+
+fn decode(month: NaiveDate, row: &Value, calculated: bool) -> Result<Row> {
     let date = epoch()
         .checked_add_days(Days::new(row[0].as_u64().context("expected date serial")?))
         .context("invalid date serial")?;
@@ -117,10 +136,18 @@ fn decode(month: NaiveDate, row: &Value) -> Result<Row> {
     let (main, fraction) = number.split_once('.').unwrap_or((&number, ""));
     let fraction = fraction.trim_end_matches('0');
     ensure!(
-        fraction.len() <= 2 && main.len() <= 12 && !main.starts_with('-'),
+        main.len() <= 12 && !main.starts_with('-') && fraction.bytes().all(|b| b.is_ascii_digit()),
         "expected nonnegative amount up to two decimals"
     );
-    let amount = main.parse::<i64>()? * 100 + format!("{fraction:0<2}").parse::<i64>()?;
+    // Sheets can return a computed cent just above or below the exact decimal
+    let (cents, tail) = fraction.split_at(fraction.len().min(2));
+    let increment = match tail {
+        "" => 0,
+        t if calculated && t.starts_with("0000000") => 0,
+        t if calculated && t.starts_with("9999999") => 1,
+        _ => bail!("sub-cent ledger amount"),
+    };
+    let amount = main.parse::<i64>()? * 100 + format!("{cents:0<2}").parse::<i64>()? + increment;
     let currency = row[5]
         .as_str()
         .filter(|c| matches!(*c, "EUR" | "BRL"))
@@ -192,10 +219,7 @@ fn parse(
         if let Some(expr) = row[4].as_str().and_then(|s| s.strip_prefix('=')) {
             // moving relative references would change their meaning
             ensure!(
-                !expr.is_empty()
-                    && expr
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b" +-*/().,%".contains(&b)),
+                movable_formula(expr),
                 "unsupported amount formula at row {}",
                 i + 10
             );
@@ -207,7 +231,10 @@ fn parse(
             );
             row[4] = calc[4].clone();
         }
-        rows.push(decode(month, &row).with_context(|| format!("invalid ledger row {}", i + 10))?);
+        rows.push(
+            decode(month, &row, cells[4].is_string())
+                .with_context(|| format!("invalid ledger row {}", i + 10))?,
+        );
         positions.push(i);
     }
     Ok(Month {
