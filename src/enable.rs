@@ -282,6 +282,90 @@ pub fn fetch(cfg: &Config, since: NaiveDate) -> Result<Snapshot> {
     })
 }
 
+fn consent_request(
+    catalog: &Value,
+    bank: &str,
+    country: &str,
+    redirect: &str,
+    state: &str,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    let callback = reqwest::Url::parse(redirect).context("invalid callback URL")?;
+    let local = matches!(
+        callback.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    );
+    ensure!(
+        callback.scheme() == "https" || (callback.scheme() == "http" && local),
+        "callback must use HTTPS or loopback"
+    );
+    ensure!(!state.trim().is_empty(), "missing authorization state");
+    let institution = list(catalog, "aspsps")?
+        .iter()
+        .find(|a| a["name"] == bank && a["country"] == country)
+        .context("Enable Banking institution not found for country")?;
+    let seconds = institution["maximum_consent_validity"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .context("missing maximum consent validity")?
+        .min(180 * 86400);
+    let until = (now + chrono::Duration::seconds(seconds))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Ok(json!({
+        "access":{"valid_until":until},
+        "aspsp":{"name":bank,"country":country},
+        "psu_type":"personal",
+        "state":state,
+        "redirect_url":redirect
+    }))
+}
+
+fn consent_link(response: &Value) -> Result<String> {
+    let value = field(response, "url")?;
+    let url = reqwest::Url::parse(value)?;
+    ensure!(
+        url.scheme() == "https" && url.host_str() == Some("auth.enablebanking.com"),
+        "unexpected consent URL"
+    );
+    Ok(value.to_owned())
+}
+
+fn session_id(response: &Value) -> Result<String> {
+    Ok(identifier(field(response, "session_id")?)?.to_owned())
+}
+
+/// Start account information consent. The caller must provide a random, single-use
+/// state and treat the returned authorization URL as private.
+pub fn authorize(
+    cfg: &Config,
+    bank: &str,
+    country: &str,
+    redirect: &str,
+    state: &str,
+) -> Result<String> {
+    let api = Api::new(cfg)?;
+    let catalog = api.send(api.client.get(format!("{HOST}/aspsps")).query(&[
+        ("country", country),
+        ("service", "AIS"),
+        ("psu_type", "personal"),
+    ]))?;
+    let body = consent_request(&catalog, bank, country, redirect, state, Utc::now())?;
+    consent_link(&api.send(api.client.post(format!("{HOST}/auth")).json(&body))?)
+}
+
+/// Call only after checking callback state. Keep the session ID in private config.
+pub fn exchange(cfg: &Config, code: &str) -> Result<String> {
+    ensure!(!code.trim().is_empty(), "missing authorization code");
+    let api = Api::new(cfg)?;
+    session_id(
+        &api.send(
+            api.client
+                .post(format!("{HOST}/sessions"))
+                .json(&json!({"code":code})),
+        )?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +538,72 @@ mod tests {
             }
             std::fs::write(&cfg.key_file, b"SECRET").unwrap();
         }
+    }
+
+    #[test]
+    fn request_only_personal_access_for_registered_bank_with_its_limit() {
+        let catalog =
+            json!({"aspsps":[{"name":"Example","country":"FR","maximum_consent_validity":86400}]});
+        let now = "2026-03-01T00:00:00Z".parse().unwrap();
+        let body = consent_request(
+            &catalog,
+            "Example",
+            "FR",
+            "https://example.test/return",
+            "nonce",
+            now,
+        )
+        .unwrap();
+        assert_eq!(body["access"]["valid_until"], "2026-03-02T00:00:00Z");
+        assert_eq!(body["psu_type"], "personal");
+        assert_eq!(body["state"], "nonce");
+        assert_eq!(body["aspsp"]["name"], "Example");
+        assert!(
+            consent_request(
+                &catalog,
+                "Example",
+                "FR",
+                "http://example.test/return",
+                "nonce",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            consent_request(
+                &catalog,
+                "Other",
+                "FR",
+                "https://example.test/return",
+                "nonce",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            consent_request(
+                &catalog,
+                "Example",
+                "FR",
+                "https://example.test/return",
+                "",
+                now
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn validate_private_onboarding_responses() {
+        let url = "https://auth.enablebanking.com/ais/start?sessionid=example";
+        assert_eq!(consent_link(&json!({"url":url})).unwrap(), url);
+        assert!(
+            consent_link(&json!({"url":"https://auth.enablebanking.com.example.test/fake"}))
+                .is_err()
+        );
+        assert_eq!(
+            session_id(&json!({"session_id":"abc-123"})).unwrap(),
+            "abc-123"
+        );
+        assert!(session_id(&json!({"session_id":"../bad"})).is_err());
     }
 }
