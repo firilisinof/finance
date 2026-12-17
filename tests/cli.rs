@@ -263,6 +263,21 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         23000
     );
     assert!(!dir.join("batch").exists());
+
+    // a failed delivery still prints the completed report, with a distinct status
+    fs::write(
+        dir.join("telegram.json"),
+        r#"{"bot_token":"not-a-token","chat_id":"1"}"#,
+    )
+    .unwrap();
+    let config = dir.join("finance.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("telegram_file='telegram.json'\n{text}")).unwrap();
+    let o = s.run(&["daily", "--notify"]);
+    assert_eq!(o.status.code(), Some(3));
+    let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(printed["summary"].as_str().unwrap().starts_with("Finance "));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Telegram"));
 }
 
 #[test]
