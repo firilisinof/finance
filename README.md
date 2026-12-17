@@ -1,0 +1,82 @@
+# Finance
+
+Finance imports personal bank data into SQLite and reconciles it with an editable Google Sheets budget. Amounts use signed integer cents. EUR and BRL stay separate. Imports request account information only.
+
+## Try it locally
+
+Use a private working directory. The example uses synthetic data and needs no credentials.
+
+```sh
+nix build
+nix develop
+cargo test --locked
+cargo run -- --config examples/fixture.toml sync --since 2026-03-01
+cargo run -- --config examples/fixture.toml transactions --json
+```
+
+`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. Add a failing test before implementing a change. Use fake transports and invented data in tests.
+
+## Configuration
+
+Set `FINANCE_CONFIG` or pass `--config`. Paths to the database and credential files resolve relative to the TOML file. The default is `finance.toml`. Keep credentials and all financial records outside the checkout. Use a private directory and a restrictive umask. Only the import process needs bank credentials.
+
+Example bank config, with synthetic placeholders. Omit a provider section to skip it.
+
+```toml
+database = "/var/lib/finance/book.sqlite"
+
+[enable]
+app_id = "example-app"
+key_file = "signing.pem"
+sessions = ["example-session"]
+
+[pluggy]
+credentials_file = "pluggy.json"
+max_age_hours = 48
+```
+
+- [Enable Banking](https://enablebanking.com/docs/api/linked-accounts) requires a personal restricted application, linked accounts and separate account-information consent. Start with an empty sessions array. In a private terminal run `finance authorize --bank N26 --country DE --redirect http://localhost:9000/callback --output /private/path/session`. Supply the bank name, country and exact registered callback for your account. Paste the browser's full return URL at the hidden prompt. The command checks state and writes the new session ID to a new owner-only file. Put it in the encrypted sessions list. Repeat for each bank and renew expired sessions. Keep private keys, callback URLs and session IDs out of logs.
+- [Meu Pluggy](https://docs.pluggy.ai/en/docs/guides/meu-pluggy-personal-use) requires the personal connector and one item ID per authorized institution. The credentials file holds JSON such as `{"clientId":"demo","clientSecret":"demo","items":{"bank":"demo-item"}}`. Recheck IDs after consent renewal. Finance refuses stale or partial refreshes.
+
+Use a separate budget config under the user with an authenticated `gog` CLI. Share the database and its directory only with the two processes. The URL file contains the Google Sheets edit link. Pick a planning end that exists in the workbook. Use a quoted ISO date.
+
+```toml
+database = "/var/lib/finance/book.sqlite"
+stipend_label = "Stipend"
+planning_end = "2027-08-31"
+telegram_file = "telegram.json" # optional
+
+[sheets]
+account = "example@example.org"
+url_file = "sheet-url"
+gog = "gog"
+
+[budget]
+cash = { EUR = 5000 }
+reserve = { EUR = 30000, BRL = 10000 }
+daily = { EUR = 1500 }
+exclude_accounts = []
+transfers = ["Own outgoing transfer", "Own incoming transfer"]
+
+[budget.aliases]
+"GYM DIRECT DEBIT" = "Gym"
+"CARD PAYMENT" = "Fatura Example"
+
+[budget.card_labels]
+"pluggy:bank:example-id" = "Fatura Example"
+```
+
+Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Keep cash current manually. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
+
+## Daily operation
+
+1. Run `finance sync` with the bank config. The default overlap is 45 days. Use `--since YYYY-MM-DD` for a different start. A failed refresh blocks reconciliation while retaining cached history. Check `connections`, `status`, `balances`, `transactions --since YYYY-MM-DD` and `bills --open`. The open amounts are provisional. Missing dates, unsupported currencies, missing references and account set changes require review.
+2. With the budget config, run `finance reconcile --dry-run --json`. Pass `--month 2026-03-01` to select another month. For a planned expense try `finance estimate --date 2027-03-12 --currency EUR --amount=-35000 --description Hotel`. Inspect the result. Add `--apply` to write. An estimate can be added independently of a bank sync.
+3. Use `finance forecast --until 2027-08-31` or `finance daily --json` for all horizons. Daily includes the previous month during the first week, then the current and upcoming tabs through the configured end or last tab. Each projection starts from bank balances plus cash. It applies estimated movements and daily allowances, includes overdue expenses in the loaded months, then subtracts the reserve from the lowest projected balance. Negative remaining amounts indicate a projected shortfall. The stipend prefix selects the next estimated income for the first horizon.
+4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in `{"bot_token":"example","chat_id":"123"}`. Review items suppress daily writes and forecasts. A delivery timeout is ambiguous. Check the chat before retrying.
+
+Finance expects Portuguese month tabs like `Março 2026`, headers `Data, Descrição, Tipo, Situação, Valor, Moeda, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. It writes only A through F, newest first. Simple arithmetic amount formulas are preserved. Other expressions and edits to formula amounts require manual review.
+
+Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
+
+Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.

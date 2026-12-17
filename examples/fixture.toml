@@ -1,0 +1,2 @@
+database = "example.sqlite"
+fixture_file = "sample.json"

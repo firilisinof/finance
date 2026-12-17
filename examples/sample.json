@@ -1,0 +1,9 @@
+{
+  "accounts": [
+    {"id":"example","name":"Example bank","kind":"bank","currency":"EUR","balance":243000}
+  ],
+  "entries": [
+    {"account":"example","id":"one","date":"2026-03-15","description":"Example meal","amount":-412,"pending":false,"bill_month":null}
+  ],
+  "bills": []
+}
