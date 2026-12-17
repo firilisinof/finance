@@ -229,3 +229,42 @@ fn config_and_auth_keep_item_ids_and_secrets_private() {
         assert!(!format!("{err:#}").contains("synthetic"));
     }
 }
+
+#[test]
+fn malformed_results_cannot_panic_or_masquerade_as_empty() {
+    for mut body in [json!("unexpected"), json!({}), json!({"results":{}})] {
+        assert!(results(&mut body).is_err());
+    }
+}
+
+#[test]
+fn wrong_institution_is_rejected_before_fetching_transactions() {
+    let mut account = account_json();
+    account["itemId"] = json!("foreign");
+    let mut api = FakeApi(VecDeque::from([
+        ("/items/i1", current_item()),
+        (
+            "/accounts?itemId=i1&page=1",
+            json!({"page":1,"totalPages":1,"results":[account]}),
+        ),
+    ]));
+    let now = "2026-03-02T00:00:00Z".parse().unwrap();
+    let err = collect(
+        &mut api,
+        &BTreeMap::from([("bank".into(), "i1".into())]),
+        "2026-02-01".parse().unwrap(),
+        now,
+        48,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("item"));
+}
+
+#[test]
+fn cursor_page_total_mismatch_fails_closed() {
+    let mut api = FakeApi(VecDeque::from([(
+        "/accounts?itemId=i1&page=1",
+        json!({"page":1,"totalPages":1,"total":2,"results":[account_json()]}),
+    )]));
+    assert!(pages(&mut api, "/accounts?itemId=i1").is_err());
+}

@@ -1,11 +1,19 @@
 //! Read-only imports from preauthorized Meu Pluggy items.
 
-#[cfg(test)]
-mod tests;
-
+use crate::{Account, Bill, Entry, Kind, Snapshot};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use reqwest::{
+    blocking::{Client, Request},
+    header::HeaderValue,
+};
+use serde::Deserialize;
 use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 fn minor(value: &Value) -> Result<i64> {
     let repr = value
@@ -47,9 +55,6 @@ fn check_item(item: &Value, now: DateTime<Utc>, max_age: u32) -> Result<()> {
     );
     Ok(())
 }
-
-use crate::{Account, Entry, Kind};
-use chrono::NaiveDate;
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
@@ -128,10 +133,6 @@ fn transaction(account: &Account, v: &Value) -> Result<Entry> {
     })
 }
 
-use crate::Bill;
-use chrono::{Datelike, Months};
-use std::collections::BTreeMap;
-
 fn card_bills(
     card: &Account,
     raw: &Value,
@@ -198,9 +199,6 @@ fn card_bills(
         .collect())
 }
 
-use crate::Snapshot;
-use std::collections::BTreeSet;
-
 trait Api {
     fn get(&mut self, path: &str) -> Result<Value>;
 }
@@ -213,7 +211,11 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn results(page: &mut Value) -> Result<Vec<Value>> {
-    match page["results"].take() {
+    match page
+        .get_mut("results")
+        .context("missing Pluggy page results")?
+        .take()
+    {
         Value::Array(v) => Ok(v),
         _ => anyhow::bail!("missing Pluggy page results"),
     }
@@ -232,6 +234,12 @@ fn pages(api: &mut impl Api, query: &str) -> Result<Vec<Value>> {
         );
         rows.extend(results(&mut page)?);
         if number >= count {
+            if let Some(total) = page.get("total") {
+                ensure!(
+                    total.as_u64() == Some(rows.len() as u64),
+                    "incomplete Pluggy results"
+                );
+            }
             return Ok(rows);
         }
     }
@@ -290,6 +298,12 @@ fn collect(
             "no Pluggy accounts available for {alias}"
         );
         for raw in accounts {
+            if let Some(returned) = raw.get("itemId") {
+                ensure!(
+                    returned.as_str() == Some(item.as_str()),
+                    "unexpected Pluggy item for account"
+                );
+            }
             let id = string(&raw, "id")?;
             ensure!(
                 valid_id(id) && account_ids.insert(id.to_owned()),
@@ -315,13 +329,6 @@ fn collect(
     }
     Ok(snapshot)
 }
-
-use reqwest::{
-    blocking::{Client, Request},
-    header::HeaderValue,
-};
-use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -426,3 +433,6 @@ pub fn fetch(config: &Config, since: NaiveDate) -> Result<Snapshot> {
         config.max_age_hours,
     )
 }
+
+#[cfg(test)]
+mod tests;
