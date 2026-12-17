@@ -2,6 +2,19 @@ use serde_json::{Value, json};
 use std::fs;
 use std::process::{Command, Output};
 
+/// Writers of fake executables exclude every spawn. On Linux a child forked by
+/// another thread can briefly inherit the open write handle, and executing the
+/// script then fails with ETXTBSY ("Text file busy").
+static SCRIPTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(unix)]
+fn write_script(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _writing = SCRIPTS.write().unwrap_or_else(|e| e.into_inner());
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 struct Sandbox(tempfile::TempDir);
 impl Sandbox {
     fn new() -> Self {
@@ -19,6 +32,7 @@ impl Sandbox {
         Self(dir)
     }
     fn run(&self, args: &[&str]) -> Output {
+        let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         Command::new(env!("CARGO_BIN_EXE_finance"))
             .env_clear()
             // the fake gog needs coreutils from the Nix sandbox
@@ -76,10 +90,9 @@ fn failed_refresh_keeps_data_but_blocks_writes() {
 
 #[cfg(unix)]
 fn fake_sheet(s: &Sandbox) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = s.0.path();
     let script = dir.join("fake-gog");
-    fs::write(
+    write_script(
         &script,
         r#"#!/bin/sh
 set -eu
@@ -91,9 +104,7 @@ case "$2" in
     *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     fs::write(
         dir.join("url"),
         "https://docs.google.com/spreadsheets/d/example/edit",
@@ -221,13 +232,12 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         "Dezembro",
     ][now.month0() as usize];
     let path = dir.join("fake-gog");
-    fs::write(
+    write_script(
         &path,
-        fs::read_to_string(&path)
+        &fs::read_to_string(&path)
             .unwrap()
             .replace("Março 2026", &format!("{name} {}", now.year())),
-    )
-    .unwrap();
+    );
     let mut before: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
     before["values"]
         .as_array_mut()
@@ -275,6 +285,7 @@ fn sync_declines_to_overlap_a_ledger_job() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("already running"));
 }
 
+#[cfg(unix)]
 #[test]
 fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
     use chrono::{Datelike, Local, Months, NaiveDate};
@@ -347,7 +358,7 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
         script.push_str(&format!("*\"{name}\"*) cat {i};;\n"));
     }
     script.push_str("*) exit 2;; esac;;\n*) exit 3;; esac\n");
-    fs::write(dir.join("fake-gog"), script).unwrap();
+    write_script(&dir.join("fake-gog"), &script);
     fs::write(dir.join("metadata"), json!({"sheets":tabs}).to_string()).unwrap();
     fs::write(dir.join("example.json"),json!({"accounts":[{"id":"demo","kind":"bank","name":"Example","balance":10000,"currency":"EUR"}],"entries":[],"bills":[]}).to_string()).unwrap();
     let config = dir.join("finance.toml");
