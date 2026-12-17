@@ -2,6 +2,11 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use std::fs::File;
 use std::io::Read;
+use std::io::Write;
+use std::io::{BufRead, BufReader, IsTerminal};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
 
 struct Pending {
     state: String,
@@ -48,11 +53,6 @@ impl Pending {
     }
 }
 
-use std::path::Path;
-
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-
 fn complete(
     redirect: &str,
     path: &Path,
@@ -69,10 +69,72 @@ fn complete(
         .mode(0o600)
         .open(path)
         .context("cannot create private session file")?;
-    let session = exchange(&code)?;
+    let session = exchange(&code).context(
+        "consent exchange failed, session output remains empty. Retry with a new filename",
+    )?;
     writeln!(out, "{session}")?;
     out.sync_all()?;
     Ok(())
+}
+
+fn terminal_mode(tty: &File, arg: &str) -> Result<String> {
+    let out = Command::new("stty")
+        .arg(arg)
+        .stdin(tty.try_clone()?)
+        .output()
+        .context("stty must be installed for interactive consent")?;
+    ensure!(
+        out.status.success(),
+        "failed to configure interactive terminal"
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn prompt(tty: &mut File, url: &str) -> Result<String> {
+    ensure!(tty.is_terminal(), "interactive terminal required");
+    ensure!(
+        !url.chars().any(char::is_control),
+        "malformed authorization URL"
+    );
+    let previous = terminal_mode(tty, "-g")?;
+    terminal_mode(tty, "-echo")?;
+    let result = (|| -> Result<String> {
+        writeln!(
+            tty,
+            "Open this private link in your browser and approve account access.\n{url}\nPaste the full callback URL here and press Return. Input is hidden."
+        )?;
+        tty.flush()?;
+        let mut line = String::new();
+        BufReader::new(&*tty).read_line(&mut line)?;
+        Ok(line)
+    })();
+    terminal_mode(tty, previous.trim())
+        .context("unable to restore terminal settings. Run stty sane")?;
+    result
+}
+
+/// Authorize one bank interactively. Only the private output file receives the session ID.
+pub fn onboard(
+    cfg: &super::Config,
+    bank: &str,
+    country: &str,
+    redirect: &str,
+    session_file: &Path,
+) -> Result<()> {
+    let mut tty = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("interactive terminal required for consent")?;
+    complete(
+        redirect,
+        session_file,
+        |state| {
+            let link = super::authorize(cfg, bank, country, redirect, state)?;
+            prompt(&mut tty, &link)
+        },
+        |code| super::exchange(cfg, code),
+    )
 }
 
 #[cfg(test)]
@@ -167,5 +229,27 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(file).unwrap(), "new");
+    }
+
+    #[test]
+    fn redirected_input_cannot_receive_consent_link() {
+        let mut file = tempfile::tempfile().unwrap();
+        let err = prompt(&mut file, "https://example.test/secret").unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"));
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+    #[test]
+    fn retained_empty_file_on_exchange_failure_is_explained() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("session");
+        let err = complete(
+            CALLBACK,
+            &file,
+            |state| Ok(format!("{CALLBACK}?state={state}&code=abc")),
+            |_| anyhow::bail!("service unavailable"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty"));
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 }
