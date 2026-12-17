@@ -185,3 +185,122 @@ fn url_file_accepts_only_sheet_links() {
         assert!(spreadsheet_id(invalid).is_err());
     }
 }
+
+#[cfg(unix)]
+struct FakeGog {
+    root: tempfile::TempDir,
+    config: Config,
+}
+
+#[cfg(unix)]
+impl FakeGog {
+    fn new() -> Self {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            gog: root.path().join("gog"),
+            account: "person@example.invalid".into(),
+            url_file: root.path().join("url"),
+        };
+        fs::write(
+            &config.url_file,
+            "https://docs.google.com/spreadsheets/d/synthetic/edit",
+        )
+        .unwrap();
+        fs::write(
+            &config.gog,
+            r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+test "$1" = sheets
+test "$3" = synthetic
+case "$*" in *"--account person@example.invalid"*"--no-input"*"--json"*) ;; *) exit 20;; esac
+case "$2" in
+metadata) echo '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":25}}]}' ;;
+get)
+    if [ -f fail ]; then echo 'private detail' >&2; exit 1; fi
+    case "$4" in
+    "'Dezembro 2026'!A10:H") cat grid ;;
+    "'Dezembro 2026'!A13:F") cat values ;;
+    *) exit 3 ;;
+    esac ;;
+batch-request)
+    case "$*" in *"--requests-json=@-"*"--force"*) ;; *) exit 22;; esac
+    cat > batch
+    if [ -f after ]; then cp after grid; fi
+    echo '{}' ;;
+*) exit 7;;
+esac"#,
+        )
+        .unwrap();
+        fs::set_permissions(&config.gog, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake = Self { root, config };
+        fake.write("grid", grid());
+        fake.write(
+            "values",
+            json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]]),
+        );
+        fake
+    }
+    fn write(&self, file: &str, values: Value) {
+        std::fs::write(
+            self.root.path().join(file),
+            json!({"values":values}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_a_single_month_from_gog_and_redacts_errors() {
+    let fake = FakeGog::new();
+    assert_eq!(list_months(&fake.config).unwrap(), [date()]);
+    let rows = read(&fake.config, date().succ_opt().unwrap()).unwrap().rows;
+    assert_eq!(rows[0].amount, -390);
+    fake.write("fail", json!(false));
+    let err = read(&fake.config, date()).err().unwrap();
+    assert!(!format!("{err:#}").contains("private detail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rechecks_before_apply_skips_retries_and_verifies_batch() {
+    let fake = FakeGog::new();
+    let mut raw = grid();
+    raw[3][4] = json!(2);
+    fake.write("grid", raw.clone());
+    let original = read(&fake.config, date()).unwrap();
+    let mut after = original.rows.clone();
+    after[0].estimated = false;
+    after[0].amount = -425;
+    let batch = fake.root.path().join("batch");
+
+    apply(&fake.config, &original, &original.rows).unwrap();
+    assert!(!batch.exists());
+
+    raw[3][1] = json!("my manual edit");
+    fake.write("grid", raw.clone());
+    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(!batch.exists());
+
+    raw[3][1] = json!("Food");
+    fake.write("grid", raw.clone());
+    raw[3][3] = json!("Confirmado");
+    raw[3][4] = json!(4.25);
+    fake.write("after", raw);
+    apply(&fake.config, &original, &after).unwrap();
+    let sent: Value = serde_json::from_slice(&std::fs::read(batch).unwrap()).unwrap();
+    assert_eq!(sent[0]["updateCells"]["start"]["rowIndex"], 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn fails_if_gog_reports_success_without_updating_values() {
+    let fake = FakeGog::new();
+    let original = read(&fake.config, date()).unwrap();
+    let mut after = original.rows.clone();
+    after.push(extra());
+    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(fake.root.path().join("batch").exists());
+}

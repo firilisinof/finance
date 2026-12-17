@@ -347,3 +347,125 @@ fn spreadsheet_id(url: &str) -> Result<&str> {
         })
         .context("invalid Google Sheets URL in configured file")
 }
+
+use std::process::{Command, Stdio};
+
+impl Config {
+    fn book(&self) -> Result<String> {
+        let url = std::fs::read_to_string(&self.url_file)
+            .context("could not load spreadsheet URL file")?;
+        Ok(spreadsheet_id(&url)?.into())
+    }
+
+    fn command(&self, action: &str, book: &str, options: &[&str]) -> Result<Command> {
+        ensure!(
+            !self.account.trim().is_empty() && !self.account.starts_with('-'),
+            "missing or invalid Google account"
+        );
+        let mut cmd = Command::new(&self.gog);
+        cmd.args(["sheets", action, book])
+            .args(options)
+            .args(["--account", &self.account, "--no-input", "--json"])
+            .stderr(Stdio::null());
+        Ok(cmd)
+    }
+
+    fn query(&self, action: &str, book: &str, options: &[&str]) -> Result<Value> {
+        let output = self
+            .command(action, book, options)?
+            .arg("--readonly")
+            .output()
+            .context("could not start gog")?;
+        ensure!(
+            output.status.success(),
+            "gog sheets {action} failed ({})",
+            output.status
+        );
+        serde_json::from_slice(&output.stdout).context("invalid JSON from gog")
+    }
+
+    fn tabs(&self, book: &str) -> Result<BTreeMap<NaiveDate, Tab>> {
+        tabs(&self.query("metadata", book, &[])?)
+    }
+}
+
+/// Return the first day of each available ledger month, oldest first.
+pub fn list_months(config: &Config) -> Result<Vec<NaiveDate>> {
+    Ok(config.tabs(&config.book()?)?.into_keys().collect())
+}
+
+/// Read a single monthly tab and retain the original cells for conflict detection.
+pub fn read(config: &Config, month: NaiveDate) -> Result<Month> {
+    let month = month.with_day(1).context("invalid calendar month")?;
+    let book = config.book()?;
+    let tab = config
+        .tabs(&book)?
+        .remove(&month)
+        .with_context(|| format!("missing tab for {month}"))?;
+    let get = |range: &str, render: &str| -> Result<Value> {
+        let mut result = config.query(
+            "get",
+            &book,
+            &[&format!("'{}'!{range}", tab.title), "--render", render],
+        )?;
+        Ok(result["values"].take())
+    };
+    let grid = get("A10:H", "FORMULA")?;
+    let calculated = if grid.as_array().is_some_and(|rows| {
+        rows.iter()
+            .skip(3)
+            .any(|r| r[4].as_str().is_some_and(|s| s.starts_with('=')))
+    }) {
+        Some(get("A13:F", "UNFORMATTED_VALUE")?)
+    } else {
+        None
+    };
+    parse(book, tab, month, grid, calculated.as_ref())
+}
+
+/// Check a proposed month without writing and return the number of row edits.
+pub fn validate(before: &Month, after: &[Row]) -> Result<usize> {
+    Ok(changes(before, after)?.len())
+}
+
+/// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
+/// operation, so re-read immediately before the batch and verify the outcome.
+pub fn apply(config: &Config, before: &Month, after: &[Row]) -> Result<()> {
+    let batch = changes(before, after)?;
+    if batch.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        read(config, before.month)? == *before,
+        "monthly tab changed since reconciliation, re-read before applying"
+    );
+    let mut child = config
+        .command(
+            "batch-request",
+            &before.book,
+            &["--requests-json=@-", "--force"],
+        )?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context("could not start gog")?;
+    let input = child.stdin.take().context("missing batch input pipe")?;
+    let sent = serde_json::to_writer(input, &batch);
+    let status = child
+        .wait()
+        .context("unknown sheet write outcome, re-read before retry")?;
+    sent.context("could not submit batch, re-read before retry")?;
+    ensure!(
+        status.success(),
+        "gog batch failed ({status}), re-read before retry"
+    );
+    let verified =
+        read(config, before.month).context("could not verify batch, re-read before retry")?;
+    ensure!(
+        verified.book == before.book
+            && verified.tab == before.tab
+            && verified.rows == sorted(after),
+        "sheet values differ after batch, inspect the month before retrying"
+    );
+    Ok(())
+}
