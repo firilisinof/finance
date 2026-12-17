@@ -48,8 +48,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// Human-readable reason without the record's identifiers.
-    pub fn describe(self) -> &'static str {
+    fn describe(self) -> &'static str {
         match self {
             Self::ZeroAmount => "zero amount",
             Self::MissingDescription => "missing description",
