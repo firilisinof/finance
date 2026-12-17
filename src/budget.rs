@@ -325,6 +325,11 @@ pub fn plan(
         }
     }
     for bill in s.bills.iter().filter(|v| (from..=until).contains(&v.due)) {
+        if bill.needs_review {
+            p.review
+                .push(format!("{} statement total needs verification", bill.due));
+            continue;
+        }
         let a = account(s, &bill.account)?;
         let Some(name) = b.card_labels.get(&bill.account) else {
             p.review.push(format!("{} unmapped card", bill.due));
@@ -551,6 +556,7 @@ mod tests {
             due: day(18),
             amount: 1700,
             closed: false,
+            needs_review: false,
         });
         let mut b = Budget::default();
         b.transfers.push("transfer".into());
@@ -558,6 +564,10 @@ mod tests {
         let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
         assert_eq!(p.rows, vec![row(18, "Card", -1700)]);
         assert!(p.review.is_empty());
+        s.bills[0].needs_review = true;
+        let disputed = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        assert!(disputed.rows.is_empty());
+        assert_eq!(disputed.review.len(), 1);
         Ok(())
     }
     #[test]

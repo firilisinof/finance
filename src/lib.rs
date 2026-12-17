@@ -38,6 +38,8 @@ pub struct Bill {
     pub due: NaiveDate,
     pub amount: i64,
     pub closed: bool,
+    #[serde(default)]
+    pub needs_review: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

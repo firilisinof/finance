@@ -133,6 +133,54 @@ fn transaction(account: &Account, v: &Value) -> Result<Entry> {
     })
 }
 
+// Some BRL statements arrive in ten-thousandths of a real. Accept a cent
+// amount only if the corresponding payments corroborate it to half a cent.
+fn statement_amount(row: &Value, currency: &str) -> Result<(i64, bool)> {
+    let value = &row["totalAmount"];
+    if let Ok(exact) = minor(value) {
+        return Ok((exact, false));
+    }
+    let raw = value
+        .as_number()
+        .context("missing statement amount")?
+        .to_string();
+    let (main, fraction) = raw.split_once('.').context("invalid statement amount")?;
+    let digits = fraction.trim_end_matches('0');
+    ensure!(
+        currency == "BRL"
+            && (3..=4).contains(&digits.len())
+            && digits.bytes().all(|c| c.is_ascii_digit()),
+        "unsupported statement precision"
+    );
+    let units = format!("{main}{digits:0<4}")
+        .parse::<i128>()
+        .context("invalid statement amount")?;
+    let near = i64::try_from(units / 100).context("statement overflow")?;
+    let nearest = if (units % 100).abs() >= 50 {
+        near.checked_add(units.signum() as i64)
+            .context("statement overflow")?
+    } else {
+        near
+    };
+    let paid = row["payments"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .and_then(|payments| {
+            payments.iter().try_fold(0i64, |sum, p| {
+                if p["currencyCode"] != currency {
+                    return None;
+                }
+                sum.checked_add(minor(&p["amount"]).ok()?)
+            })
+        });
+    if let Some(total) = paid
+        && (units - i128::from(total) * 100).abs() <= 50
+    {
+        return Ok((total, false));
+    }
+    Ok((nearest, true))
+}
+
 fn card_bills(
     card: &Account,
     raw: &Value,
@@ -146,12 +194,13 @@ fn card_bills(
             "unexpected bill currency"
         );
         let due = date(string(row, "dueDate")?)?;
-        let amount = minor(&row["totalAmount"])?;
+        let (amount, needs_review) = statement_amount(row, &card.currency)?;
         let bill = Bill {
             account: card.id.clone(),
             due,
             amount,
             closed: true,
+            needs_review,
         };
         ensure!(
             bills.insert(due.with_day(1).unwrap(), bill).is_none(),
@@ -184,6 +233,7 @@ fn card_bills(
             due: cycle.with_day(due.day().min(days)).unwrap(),
             amount: 0,
             closed: false,
+            needs_review: false,
         });
         if !bill.closed {
             bill.amount = bill.amount.checked_sub(e.amount).context("bill overflow")?;

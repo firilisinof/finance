@@ -94,13 +94,15 @@ fn invoices_use_exact_totals_and_keep_pending_charges_separate() {
                 account: card.id.clone(),
                 due: "2026-03-10".parse().unwrap(),
                 amount: 9864,
-                closed: true
+                closed: true,
+                needs_review: false
             },
             Bill {
                 account: card.id.clone(),
                 due: "2026-04-10".parse().unwrap(),
                 amount: 4132,
-                closed: false
+                closed: false,
+                needs_review: false
             },
         ]
     );
@@ -282,4 +284,34 @@ fn cursor_page_total_mismatch_fails_closed() {
         json!({"page":1,"totalPages":1,"total":2,"results":[account_json()]}),
     )]));
     assert!(pages(&mut api, "/accounts?itemId=i1").is_err());
+}
+
+#[test]
+fn fractional_brl_statement_requires_corresponding_cent_payment() {
+    let raw = account_json();
+    let card = account("sample", &raw).unwrap();
+    let make = |total: Value, paid: Value| {
+        let row = json!({"dueDate":"2026-03-10","totalAmount":total,"totalAmountCurrencyCode":"BRL","payments":[{"amount":paid,"currencyCode":"BRL"}]});
+        Ok::<Bill, anyhow::Error>(card_bills(&card, &raw, &[], &[row])?.remove(0))
+    };
+    for (total, paid, expected) in [
+        ("10.0043", "10.00", 1000),
+        ("9.9985", "10.00", 1000),
+        ("10.0050", "10.01", 1001),
+        ("10.005", "10", 1000),
+    ] {
+        let bill = make(
+            serde_json::from_str(total).unwrap(),
+            serde_json::from_str(paid).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bill.amount, expected);
+        assert!(bill.closed);
+        assert!(!bill.needs_review);
+    }
+    let partial = make(json!(15.1234), json!(10)).unwrap();
+    assert!(partial.needs_review);
+    assert_eq!(partial.amount, 1512);
+    assert!(make(json!(15.12345), json!(15.12)).is_err());
+    assert!(minor(&json!(10.0043)).is_err());
 }
