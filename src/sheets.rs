@@ -34,27 +34,59 @@ fn default_gog() -> PathBuf {
 #[cfg(test)]
 mod tests;
 
+/// One-based sheet row of the ledger header. Every grid read starts here.
+const HEADER_ROW: usize = 10;
+/// Grid index of the first entry, after the header and the BRL and EUR carry rows.
+const FIRST_ENTRY: usize = 3;
+const HEADER: [&str; 8] = [
+    "Data",
+    "Descrição",
+    "Tipo",
+    "Situação",
+    "Valor",
+    "Moeda",
+    "BRL",
+    "EUR",
+];
+// grid columns
+const KIND: usize = 2;
+const AMOUNT: usize = 4;
+const CURRENCY: usize = 5;
+const BRL_HELPER: usize = 6;
+const EUR_HELPER: usize = 7;
+
+/// One-based sheet row for a grid index, as shown in messages.
+fn sheet_row(index: usize) -> usize {
+    HEADER_ROW + index
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Tab {
     id: u32,
     title: String,
 }
 
+const MONTH_NAMES: [&str; 12] = [
+    "Janeiro",
+    "Fevereiro",
+    "Março",
+    "Abril",
+    "Maio",
+    "Junho",
+    "Julho",
+    "Agosto",
+    "Setembro",
+    "Outubro",
+    "Novembro",
+    "Dezembro",
+];
+
+/// The tab title for a month, such as `Março 2026`.
+pub fn tab_title(month: NaiveDate) -> String {
+    format!("{} {}", MONTH_NAMES[month.month0() as usize], month.year())
+}
+
 fn tabs(metadata: &Value) -> Result<BTreeMap<NaiveDate, Tab>> {
-    const NAMES: [&str; 12] = [
-        "Janeiro",
-        "Fevereiro",
-        "Março",
-        "Abril",
-        "Maio",
-        "Junho",
-        "Julho",
-        "Agosto",
-        "Setembro",
-        "Outubro",
-        "Novembro",
-        "Dezembro",
-    ];
     let mut result = BTreeMap::new();
     for sheet in metadata["sheets"]
         .as_array()
@@ -65,7 +97,7 @@ fn tabs(metadata: &Value) -> Result<BTreeMap<NaiveDate, Tab>> {
         let Some((name, year)) = title.split_once(' ') else {
             continue;
         };
-        let Some(month) = NAMES.iter().position(|&s| s == name) else {
+        let Some(month) = MONTH_NAMES.iter().position(|&s| s == name) else {
             continue;
         };
         if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
@@ -186,54 +218,47 @@ fn parse(
 ) -> Result<Month> {
     let source = grid.as_array().context("missing ledger rows")?;
     ensure!(
-        source.len() >= 4
-            && grid[0]
-                == json!([
-                    "Data",
-                    "Descrição",
-                    "Tipo",
-                    "Situação",
-                    "Valor",
-                    "Moeda",
-                    "BRL",
-                    "EUR"
-                ]),
+        source.len() > FIRST_ENTRY && grid[0] == json!(HEADER),
         "unexpected monthly ledger header or capacity"
     );
     ensure!(
-        grid[1][5] == "BRL" && grid[2][5] == "EUR",
+        grid[1][CURRENCY] == "BRL" && grid[2][CURRENCY] == "EUR",
         "unexpected carry-over rows"
     );
     let mut rows = vec![];
     let mut positions = vec![];
-    for (i, cells) in source.iter().enumerate().skip(3) {
+    for (i, cells) in source.iter().enumerate().skip(FIRST_ENTRY) {
         ensure!(
-            (6..8).all(|n| cells[n].as_str().is_some_and(|s| s.starts_with('='))),
+            [BRL_HELPER, EUR_HELPER]
+                .iter()
+                .all(|&n| cells[n].as_str().is_some_and(|s| s.starts_with('='))),
             "missing currency helper at row {}",
-            i + 10
+            sheet_row(i)
         );
-        if (0..6).all(|n| blank(&cells[n])) {
+        if (0..=CURRENCY).all(|n| blank(&cells[n])) {
             continue;
         }
         let mut row = cells.clone();
-        if let Some(expr) = row[4].as_str().and_then(|s| s.strip_prefix('=')) {
+        if let Some(expr) = row[AMOUNT].as_str().and_then(|s| s.strip_prefix('=')) {
             // moving relative references would change their meaning
             ensure!(
                 movable_formula(expr),
                 "unsupported amount formula at row {}",
-                i + 10
+                sheet_row(i)
             );
-            let calc = &evaluated.context("missing calculated amounts")?[i - 3];
+            let calc = &evaluated.context("missing calculated amounts")?[i - FIRST_ENTRY];
             ensure!(
-                [0, 1, 2, 3, 5].iter().all(|&n| calc[n] == row[n]),
+                (0..=CURRENCY)
+                    .filter(|&n| n != AMOUNT)
+                    .all(|n| calc[n] == row[n]),
                 "row {} changed during read",
-                i + 10
+                sheet_row(i)
             );
-            row[4] = calc[4].clone();
+            row[AMOUNT] = calc[AMOUNT].clone();
         }
         rows.push(
-            decode(month, &row, cells[4].is_string())
-                .with_context(|| format!("invalid ledger row {}", i + 10))?,
+            decode(month, &row, cells[AMOUNT].is_string())
+                .with_context(|| format!("invalid ledger row {}", sheet_row(i)))?,
         );
         positions.push(i);
     }
@@ -247,30 +272,71 @@ fn parse(
     })
 }
 
-fn cells(row: &Row, original: Option<&Value>) -> Result<Value> {
-    let magnitude = row.amount.unsigned_abs();
-    let mut entry = json!([
-        {"numberValue":(row.date - epoch()).num_days()},
-        {"stringValue":row.description},
-        {"stringValue":if row.amount < 0 {"Despesa"} else {"Receita"}},
-        {"stringValue":if row.estimated {"Estimado"} else {"Confirmado"}},
-        {"numberValue":format!("{}.{:02}",magnitude/100, magnitude%100).parse::<serde_json::Number>()?},
-        {"stringValue":row.currency}
-    ]);
-    if let Some(old) = original {
-        entry[2] = json!({"stringValue": old[2]});
-        if let Some(formula) = old[4].as_str() {
-            entry[4] = json!({"formulaValue":formula});
+/// A Sheets API `ExtendedValue`. Text is always a literal string, never a formula.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+enum Cell {
+    #[serde(rename = "numberValue")]
+    Number(serde_json::Number),
+    #[serde(rename = "stringValue")]
+    Text(String),
+    #[serde(rename = "formulaValue")]
+    Formula(String),
+}
+
+/// A rewrite of columns A to F at one grid index.
+#[derive(Debug)]
+struct Edit {
+    index: usize,
+    cells: Vec<Cell>,
+}
+
+impl Edit {
+    fn formula(&self) -> Option<&str> {
+        match &self.cells[AMOUNT] {
+            Cell::Formula(f) => Some(f),
+            _ => None,
         }
     }
-    Ok(Value::Array(
-        entry
-            .as_array()
-            .unwrap()
+
+    fn request(&self, sheet_id: u32) -> Value {
+        let values: Vec<_> = self
+            .cells
             .iter()
             .map(|value| json!({"userEnteredValue":value}))
-            .collect(),
-    ))
+            .collect();
+        json!({"updateCells":{
+            "start":{"sheetId":sheet_id,"rowIndex":sheet_row(self.index) - 1,"columnIndex":0},
+            "rows":[{"values":values}],"fields":"userEnteredValue"
+        }})
+    }
+}
+
+/// Cells for a row. A moved row keeps its original type text and amount formula.
+fn cells(row: &Row, original: Option<&Value>) -> Result<Vec<Cell>> {
+    let magnitude = row.amount.unsigned_abs();
+    let mut entry = vec![
+        Cell::Number((row.date - epoch()).num_days().into()),
+        Cell::Text(row.description.clone()),
+        Cell::Text((if row.amount < 0 { "Despesa" } else { "Receita" }).into()),
+        Cell::Text(
+            (if row.estimated {
+                "Estimado"
+            } else {
+                "Confirmado"
+            })
+            .into(),
+        ),
+        Cell::Number(format!("{}.{:02}", magnitude / 100, magnitude % 100).parse()?),
+        Cell::Text(row.currency.clone()),
+    ];
+    if let Some(old) = original {
+        let kind = old[KIND].as_str().context("missing original row type")?;
+        entry[KIND] = Cell::Text(kind.into());
+        if let Some(formula) = old[AMOUNT].as_str() {
+            entry[AMOUNT] = Cell::Formula(formula.into());
+        }
+    }
+    Ok(entry)
 }
 
 fn sorted(rows: &[Row]) -> Vec<Row> {
@@ -279,12 +345,12 @@ fn sorted(rows: &[Row]) -> Vec<Row> {
     result
 }
 
-fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
+fn changes(month: &Month, after: &[Row]) -> Result<Vec<Edit>> {
     ensure!(
         month.rows.len() == month.positions.len(),
         "source snapshot was modified, re-read the month"
     );
-    let capacity = month.grid.as_array().unwrap().len() - 3;
+    let capacity = month.grid.as_array().context("missing ledger rows")?.len() - FIRST_ENTRY;
     ensure!(after.len() <= capacity, "monthly helper range is full");
     if after == month.rows {
         return Ok(vec![]);
@@ -299,9 +365,9 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
             originals[j] = Some(pos);
         } else {
             ensure!(
-                old.estimated && month.grid[pos][4].is_number(),
+                old.estimated && month.grid[pos][AMOUNT].is_number(),
                 "confirmed or formula row {} was modified",
-                pos + 10
+                sheet_row(pos)
             );
             changed.push((pos, old));
         }
@@ -315,12 +381,12 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
                 && r.amount.signum() == old.amount.signum()
         });
         let Some(j) = candidates.next() else {
-            bail!("missing estimate at row {}", pos + 10)
+            bail!("missing estimate at row {}", sheet_row(pos))
         };
         ensure!(
             candidates.next().is_none(),
             "ambiguous estimate at row {}",
-            pos + 10
+            sheet_row(pos)
         );
         originals[j] = Some(pos);
     }
@@ -328,7 +394,7 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
     // keep the same occupied rows plus as many free slots as we need
     let mut slots = month.positions.clone();
     slots.extend(
-        (3..capacity + 3)
+        (FIRST_ENTRY..capacity + FIRST_ENTRY)
             .filter(|i| !month.positions.contains(i))
             .take(desired.len() - slots.len()),
     );
@@ -342,7 +408,7 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
                 && row.amount.unsigned_abs() < 100_000_000_000_000
                 && (row.amount != 0 || original.is_some()),
             "invalid target row {}",
-            pos + 10
+            sheet_row(pos)
         );
         if month
             .positions
@@ -353,11 +419,10 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
         {
             continue;
         }
-        let values = cells(&row, original.map(|i| &month.grid[i]))?;
-        result.push(json!({"updateCells":{
-            "start":{"sheetId":month.tab.id,"rowIndex":pos+9,"columnIndex":0},
-            "rows":[{"values":values}],"fields":"userEnteredValue"
-        }}));
+        result.push(Edit {
+            index: pos,
+            cells: cells(&row, original.map(|i| &month.grid[i]))?,
+        });
     }
     Ok(result)
 }
@@ -415,41 +480,105 @@ impl Config {
     }
 }
 
-/// Return the first day of each available ledger month, oldest first.
-pub fn list_months(config: &Config) -> Result<Vec<NaiveDate>> {
-    Ok(config.tabs(&config.book()?)?.into_keys().collect())
+/// An opened spreadsheet. The URL file and the month tabs are read once, so a
+/// multi-month check costs one metadata request instead of one per month.
+pub struct Workbook<'a> {
+    config: &'a Config,
+    book: String,
+    tabs: BTreeMap<NaiveDate, Tab>,
 }
 
-/// Read a single monthly tab and retain the original cells for conflict detection.
-pub fn read(config: &Config, month: NaiveDate) -> Result<Month> {
-    let month = month.with_day(1).context("invalid calendar month")?;
-    let book = config.book()?;
-    let tab = config
-        .tabs(&book)?
-        .remove(&month)
-        .with_context(|| format!("missing tab for {month}"))?;
-    let get = |range: &str, render: &str| -> Result<Value> {
-        let mut result = config.query(
-            "get",
-            &book,
-            &[&format!("'{}'!{range}", tab.title), "--render", render],
-        )?;
-        result
-            .get_mut("values")
-            .map(Value::take)
-            .context("missing values in gog response")
-    };
-    let grid = get("A10:H", "FORMULA")?;
-    let calculated = if grid.as_array().is_some_and(|rows| {
-        rows.iter()
-            .skip(3)
-            .any(|r| r[4].as_str().is_some_and(|s| s.starts_with('=')))
-    }) {
-        Some(get("A13:F", "UNFORMATTED_VALUE")?)
-    } else {
-        None
-    };
-    parse(book, tab, month, grid, calculated.as_ref())
+impl<'a> Workbook<'a> {
+    pub fn open(config: &'a Config) -> Result<Self> {
+        let book = config.book()?;
+        let tabs = config.tabs(&book)?;
+        Ok(Self { config, book, tabs })
+    }
+
+    /// The first day of each available ledger month, oldest first.
+    pub fn months(&self) -> Vec<NaiveDate> {
+        self.tabs.keys().copied().collect()
+    }
+
+    /// Read a single monthly tab and retain the original cells for conflict detection.
+    pub fn read(&self, month: NaiveDate) -> Result<Month> {
+        let month = month.with_day(1).context("invalid calendar month")?;
+        let tab = self
+            .tabs
+            .get(&month)
+            .cloned()
+            .with_context(|| format!("missing tab for {month}"))?;
+        let get = |range: String, render: &str| -> Result<Value> {
+            let mut result = self.config.query(
+                "get",
+                &self.book,
+                &[&format!("'{}'!{range}", tab.title), "--render", render],
+            )?;
+            result
+                .get_mut("values")
+                .map(Value::take)
+                .context("missing values in gog response")
+        };
+        let grid = get(format!("A{HEADER_ROW}:H"), "FORMULA")?;
+        let has_formula = grid.as_array().is_some_and(|rows| {
+            rows.iter()
+                .skip(FIRST_ENTRY)
+                .any(|r| r[AMOUNT].as_str().is_some_and(|s| s.starts_with('=')))
+        });
+        let calculated = if has_formula {
+            let first = sheet_row(FIRST_ENTRY);
+            Some(get(format!("A{first}:F"), "UNFORMATTED_VALUE")?)
+        } else {
+            None
+        };
+        parse(self.book.clone(), tab, month, grid, calculated.as_ref())
+    }
+
+    /// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
+    /// operation, so re-read immediately before the batch and verify the outcome.
+    pub fn apply(&self, before: &Month, after: &[Row]) -> Result<()> {
+        ensure!(before.book == self.book, "month read from another workbook");
+        let edits = changes(before, after)?;
+        if edits.is_empty() {
+            return Ok(());
+        }
+        // the tab list is cached, so confirm the tab itself before writing to its ID
+        ensure!(
+            self.config.tabs(&self.book)?.get(&before.month) == Some(&before.tab)
+                && self.read(before.month)? == *before,
+            "monthly tab changed since reconciliation, re-read before applying"
+        );
+        let batch: Vec<_> = edits.iter().map(|e| e.request(before.tab.id)).collect();
+        let mut child = self
+            .config
+            .command(
+                "batch-request",
+                &self.book,
+                &["--requests-json=@-", "--force"],
+            )?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .context("could not start gog")?;
+        let input = child.stdin.take().context("missing batch input pipe")?;
+        let sent = serde_json::to_writer(input, &batch);
+        let status = child
+            .wait()
+            .context("unknown sheet write outcome, re-read before retry")?;
+        sent.context("could not submit batch, re-read before retry")?;
+        ensure!(
+            status.success(),
+            "gog batch failed ({status}), re-read before retry"
+        );
+        let verified = self
+            .read(before.month)
+            .context("could not verify batch, re-read before retry")?;
+        ensure!(
+            verified.rows == sorted(after) && protected_cells_match(before, &verified, &edits),
+            "sheet values differ after batch, inspect the month before retrying"
+        );
+        Ok(())
+    }
 }
 
 /// Check a proposed month without writing and return the number of row edits.
@@ -457,65 +586,22 @@ pub fn validate(before: &Month, after: &[Row]) -> Result<usize> {
     Ok(changes(before, after)?.len())
 }
 
-fn protected_cells_match(before: &Month, after: &Month, batch: &[Value]) -> bool {
-    let source = before.grid.as_array().unwrap();
-    let actual = after.grid.as_array().unwrap();
-    if source.len() != actual.len() || source[..3] != actual[..3] {
+/// Carry rows, amount formulas and currency helpers must survive the batch.
+fn protected_cells_match(before: &Month, after: &Month, edits: &[Edit]) -> bool {
+    let (Some(source), Some(actual)) = (before.grid.as_array(), after.grid.as_array()) else {
+        return false;
+    };
+    if source.len() != actual.len() || source[..FIRST_ENTRY] != actual[..FIRST_ENTRY] {
         return false;
     }
-    // replay only the formula fields of the typed batch to verify the new positions
-    let mut formulas: Vec<_> = source.iter().map(|r| r[4].as_str()).collect();
-    for req in batch {
-        let update = &req["updateCells"];
-        let pos = update["start"]["rowIndex"].as_u64().unwrap() as usize - 9;
-        formulas[pos] = update["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"].as_str();
+    let mut formulas: Vec<_> = source.iter().map(|r| r[AMOUNT].as_str()).collect();
+    for edit in edits {
+        formulas[edit.index] = edit.formula();
     }
-    (3..source.len()).all(|i| {
-        actual[i][4].as_str().filter(|s| !s.is_empty()) == formulas[i].filter(|s| !s.is_empty())
-            && source[i][6] == actual[i][6]
-            && source[i][7] == actual[i][7]
+    (FIRST_ENTRY..source.len()).all(|i| {
+        actual[i][AMOUNT].as_str().filter(|s| !s.is_empty())
+            == formulas[i].filter(|s| !s.is_empty())
+            && source[i][BRL_HELPER] == actual[i][BRL_HELPER]
+            && source[i][EUR_HELPER] == actual[i][EUR_HELPER]
     })
-}
-
-/// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
-/// operation, so re-read immediately before the batch and verify the outcome.
-pub fn apply(config: &Config, before: &Month, after: &[Row]) -> Result<()> {
-    let batch = changes(before, after)?;
-    if batch.is_empty() {
-        return Ok(());
-    }
-    ensure!(
-        read(config, before.month)? == *before,
-        "monthly tab changed since reconciliation, re-read before applying"
-    );
-    let mut child = config
-        .command(
-            "batch-request",
-            &before.book,
-            &["--requests-json=@-", "--force"],
-        )?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .context("could not start gog")?;
-    let input = child.stdin.take().context("missing batch input pipe")?;
-    let sent = serde_json::to_writer(input, &batch);
-    let status = child
-        .wait()
-        .context("unknown sheet write outcome, re-read before retry")?;
-    sent.context("could not submit batch, re-read before retry")?;
-    ensure!(
-        status.success(),
-        "gog batch failed ({status}), re-read before retry"
-    );
-    let verified =
-        read(config, before.month).context("could not verify batch, re-read before retry")?;
-    ensure!(
-        verified.book == before.book
-            && verified.tab == before.tab
-            && verified.rows == sorted(after)
-            && protected_cells_match(before, &verified, &batch),
-        "sheet values differ after batch, inspect the month before retrying"
-    );
-    Ok(())
 }

@@ -17,6 +17,16 @@ fn selects_only_monthly_tabs_and_sorts_by_date() {
     assert_eq!(months.last_key_value().unwrap().1.id, 12);
 }
 
+#[test]
+fn tab_titles_round_trip() {
+    let titles: Vec<_> = (1..=12)
+        .map(|m| json!({"properties":{"title":tab_title(NaiveDate::from_ymd_opt(2026, m, 1).unwrap()),"sheetId":m}}))
+        .collect();
+    let parsed = tabs(&json!({ "sheets": titles })).unwrap();
+    assert_eq!(parsed.len(), 12);
+    assert_eq!(parsed[&"2026-03-01".parse().unwrap()].title, "Março 2026");
+}
+
 fn date() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
 }
@@ -111,6 +121,14 @@ fn accepts_bounded_grid_and_retains_manual_formula() {
     }
 }
 
+/// The batch requests that `apply` would send for these rows.
+fn requests(month: &Month, rows: &[Row]) -> Result<Value> {
+    Ok(changes(month, rows)?
+        .iter()
+        .map(|edit| edit.request(month.tab.id))
+        .collect())
+}
+
 fn extra() -> Row {
     Row {
         date: date().succ_opt().unwrap(),
@@ -127,8 +145,8 @@ fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
     assert!(changes(&month, &month.rows).unwrap().is_empty());
     let mut rows = month.rows.clone();
     rows.push(extra());
-    let batch = changes(&month, &rows).unwrap();
-    assert_eq!(batch.len(), 2);
+    let batch = requests(&month, &rows).unwrap();
+    assert_eq!(batch.as_array().unwrap().len(), 2);
     let insert = &batch[0]["updateCells"];
     assert_eq!(
         insert["start"],
@@ -216,7 +234,7 @@ test "$1" = sheets
 test "$3" = synthetic
 case "$*" in *"--account person@example.invalid"*"--no-input"*"--json"*) ;; *) exit 20;; esac
 case "$2" in
-metadata) echo '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":25}}]}' ;;
+metadata) echo metadata >> calls; echo '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":25}}]}' ;;
 get)
     if [ -f fail ]; then echo 'private detail' >&2; exit 1; fi
     case "$4" in
@@ -242,6 +260,9 @@ esac"#,
         );
         fake
     }
+    fn workbook(&self) -> Workbook<'_> {
+        Workbook::open(&self.config).unwrap()
+    }
     fn write(&self, file: &str, values: Value) {
         std::fs::write(
             self.root.path().join(file),
@@ -255,12 +276,20 @@ esac"#,
 #[test]
 fn reads_a_single_month_from_gog_and_redacts_errors() {
     let fake = FakeGog::new();
-    assert_eq!(list_months(&fake.config).unwrap(), [date()]);
-    let rows = read(&fake.config, date().succ_opt().unwrap()).unwrap().rows;
+    let book = fake.workbook();
+    assert_eq!(book.months(), [date()]);
+    let rows = book.read(date().succ_opt().unwrap()).unwrap().rows;
     assert_eq!(rows[0].amount, -390);
+    assert!(book.read(date().pred_opt().unwrap()).is_err());
     fake.write("fail", json!(false));
-    let err = read(&fake.config, date()).err().unwrap();
+    let err = book.read(date()).err().unwrap();
     assert!(!format!("{err:#}").contains("private detail"));
+    let calls = std::fs::read_to_string(fake.root.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "metadata is read once per workbook"
+    );
 }
 
 #[cfg(unix)]
@@ -270,18 +299,19 @@ fn rechecks_before_apply_skips_retries_and_verifies_batch() {
     let mut raw = grid();
     raw[3][4] = json!(2);
     fake.write("grid", raw.clone());
-    let original = read(&fake.config, date()).unwrap();
+    let book = fake.workbook();
+    let original = book.read(date()).unwrap();
     let mut after = original.rows.clone();
     after[0].estimated = false;
     after[0].amount = -425;
     let batch = fake.root.path().join("batch");
 
-    apply(&fake.config, &original, &original.rows).unwrap();
+    book.apply(&original, &original.rows).unwrap();
     assert!(!batch.exists());
 
     raw[3][1] = json!("my manual edit");
     fake.write("grid", raw.clone());
-    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(book.apply(&original, &after).is_err());
     assert!(!batch.exists());
 
     raw[3][1] = json!("Food");
@@ -289,7 +319,7 @@ fn rechecks_before_apply_skips_retries_and_verifies_batch() {
     raw[3][3] = json!("Confirmado");
     raw[3][4] = json!(4.25);
     fake.write("after", raw);
-    apply(&fake.config, &original, &after).unwrap();
+    book.apply(&original, &after).unwrap();
     let sent: Value = serde_json::from_slice(&std::fs::read(batch).unwrap()).unwrap();
     assert_eq!(sent[0]["updateCells"]["start"]["rowIndex"], 12);
 }
@@ -298,10 +328,11 @@ fn rechecks_before_apply_skips_retries_and_verifies_batch() {
 #[test]
 fn fails_if_gog_reports_success_without_updating_values() {
     let fake = FakeGog::new();
-    let original = read(&fake.config, date()).unwrap();
+    let book = fake.workbook();
+    let original = book.read(date()).unwrap();
     let mut after = original.rows.clone();
     after.push(extra());
-    assert!(apply(&fake.config, &original, &after).is_err());
+    assert!(book.apply(&original, &after).is_err());
     assert!(fake.root.path().join("batch").exists());
 }
 
@@ -310,7 +341,8 @@ fn fails_if_gog_reports_success_without_updating_values() {
 fn catches_lost_formula_or_helper_despite_matching_amounts() {
     for cell in [4, 6] {
         let fake = FakeGog::new();
-        let original = read(&fake.config, date()).unwrap();
+        let book = fake.workbook();
+        let original = book.read(date()).unwrap();
         let mut after = original.rows.clone();
         let mut added = extra();
         added.date = date();
@@ -328,7 +360,7 @@ fn catches_lost_formula_or_helper_despite_matching_amounts() {
         ]);
         updated[3][cell] = if cell == 4 { json!(3.9) } else { json!("=2") };
         fake.write("after", updated);
-        assert!(apply(&fake.config, &original, &after).is_err());
+        assert!(book.apply(&original, &after).is_err());
     }
 }
 
@@ -337,7 +369,7 @@ fn catches_lost_formula_or_helper_despite_matching_amounts() {
 fn rejects_malformed_payload() {
     let fake = FakeGog::new();
     std::fs::write(fake.root.path().join("grid"), "[]").unwrap();
-    assert!(read(&fake.config, date()).is_err());
+    assert!(fake.workbook().read(date()).is_err());
 }
 
 #[test]
@@ -360,7 +392,7 @@ fn moves_workday_estimates_only_with_fixed_date_arguments() {
         assert_eq!(before.rows[0].amount, -390);
         let mut after = before.rows.clone();
         after.push(extra());
-        let edits = changes(&before, &after).unwrap();
+        let edits = requests(&before, &after).unwrap();
         assert_eq!(
             edits[1]["updateCells"]["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"],
             formula

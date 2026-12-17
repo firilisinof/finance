@@ -201,31 +201,18 @@ fn no_unattended_authorization_or_delivery_on_empty_settings() {
 #[cfg(unix)]
 #[test]
 fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
-    use chrono::{Datelike, Local};
+    use chrono::Local;
     let s = Sandbox::new();
     fake_sheet(&s);
     let dir = s.0.path();
     let now = Local::now().date_naive();
-    let name = [
-        "Janeiro",
-        "Fevereiro",
-        "Março",
-        "Abril",
-        "Maio",
-        "Junho",
-        "Julho",
-        "Agosto",
-        "Setembro",
-        "Outubro",
-        "Novembro",
-        "Dezembro",
-    ][now.month0() as usize];
+    let name = finance::sheets::tab_title(now);
     let path = dir.join("fake-gog");
     fs::write(
         &path,
         fs::read_to_string(&path)
             .unwrap()
-            .replace("Março 2026", &format!("{name} {}", now.year())),
+            .replace("Março 2026", &name),
     )
     .unwrap();
     let mut before: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
@@ -300,27 +287,13 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
     let current = today.with_day(1).unwrap();
     let opening = current.checked_sub_months(Months::new(2)).unwrap();
     let last = current.checked_sub_months(Months::new(1)).unwrap();
-    let months = [
-        "Janeiro",
-        "Fevereiro",
-        "Março",
-        "Abril",
-        "Maio",
-        "Junho",
-        "Julho",
-        "Agosto",
-        "Setembro",
-        "Outubro",
-        "Novembro",
-        "Dezembro",
-    ];
     let mut tabs = vec![];
     let mut script = String::from(
         "#!/bin/sh\nset -eu\ncd \"${0%/*}\"\ncase \"$2\" in\nmetadata) cat metadata;;\nget) case \"$4\" in\n",
     );
     let empty: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
     for (i, d) in [opening, last, current].into_iter().enumerate() {
-        let name = format!("{} {}", months[d.month0() as usize], d.year());
+        let name = finance::sheets::tab_title(d);
         tabs.push(json!({"properties":{"title":name,"sheetId":i+1}}));
         let serial = (d - NaiveDate::from_ymd_opt(1899, 12, 30).unwrap()).num_days();
         let mut table = empty.clone();

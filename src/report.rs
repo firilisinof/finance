@@ -3,7 +3,7 @@
 use crate::{
     budget::{self, Outlook, Plan},
     config::Settings,
-    sheets::{self, Month, Row},
+    sheets::{self, Month, Row, Workbook},
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -96,7 +96,7 @@ fn first_month(today: NaiveDate, tabs: &[NaiveDate]) -> NaiveDate {
 /// Confirmed cash rows from months before the reconciliation window.
 fn earlier_cash(
     conf: &Settings,
-    sheet: &sheets::Config,
+    book: &Workbook,
     today: NaiveDate,
     first: NaiveDate,
 ) -> Result<Vec<Row>> {
@@ -111,7 +111,7 @@ fn earlier_cash(
     let mut month = cash.from.with_day(1).context("invalid cash start")?;
     while month < first {
         rows.extend(
-            sheets::read(sheet, month)?
+            book.read(month)?
                 .rows
                 .into_iter()
                 .filter(|row| !row.estimated && cash.tagged(&row.currency, &row.description)),
@@ -184,8 +184,8 @@ pub fn daily(
     today: NaiveDate,
     options: Options,
 ) -> Result<Daily> {
-    let sheet = conf.sheets()?;
-    let tabs = sheets::list_months(sheet)?;
+    let book = Workbook::open(conf.sheets()?)?;
+    let tabs = book.months();
     let end = match options.until.or(conf.planning_end) {
         Some(end) => end,
         None => last_day(*tabs.last().context("no budget horizon")?)?,
@@ -197,13 +197,13 @@ pub fn daily(
     let snapshot = store.read()?;
     let history = store.history()?;
     let first = first_month(today, &tabs);
-    let mut planned = earlier_cash(conf, sheet, today, first)?;
+    let mut planned = earlier_cash(conf, &book, today, first)?;
     let mut months: Vec<(Month, Plan)> = vec![];
     // each month repeats the card checks, so collapse identical items
     let mut review = BTreeSet::new();
     let mut month = first;
     while month <= end {
-        let before = sheets::read(sheet, month)?;
+        let before = book.read(month)?;
         let plan = budget::plan(
             &snapshot,
             &before.rows,
@@ -275,7 +275,7 @@ pub fn daily(
         );
         if options.apply {
             for (before, plan) in &months {
-                sheets::apply(sheet, before, &plan.rows)?;
+                book.apply(before, &plan.rows)?;
                 store.record(&plan.matched)?;
             }
             report.applied = true;
