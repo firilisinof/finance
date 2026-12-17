@@ -75,3 +75,44 @@ fn card_and_bank_signs_and_foreign_currency() {
     tx["accountId"] = json!("different");
     assert!(transaction(&bank, &tx).is_err());
 }
+
+#[test]
+fn invoices_use_exact_totals_and_keep_pending_charges_separate() {
+    let raw = account_json();
+    let card = account("sample", &raw).unwrap();
+    let closed = json!({"dueDate":"2026-03-10T00:00:00Z","totalAmount":98.64,"totalAmountCurrencyCode":"BRL"});
+    let pending = transaction(&card, &purchase()).unwrap();
+    let mut next = pending.clone();
+    next.bill_month = Some("2026-04".into());
+    let mut credit = next.clone();
+    credit.amount = 123;
+    let bills = card_bills(&card, &raw, &[pending, next, credit], &[closed]).unwrap();
+    assert_eq!(
+        bills,
+        vec![
+            Bill {
+                account: card.id.clone(),
+                due: "2026-03-10".parse().unwrap(),
+                amount: 9864,
+                closed: true
+            },
+            Bill {
+                account: card.id.clone(),
+                due: "2026-04-10".parse().unwrap(),
+                amount: 4132,
+                closed: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn missing_forecast_uses_only_the_reported_current_invoice() {
+    let mut raw = account_json();
+    let card = account("sample", &raw).unwrap();
+    let bills = card_bills(&card, &raw, &[], &[]).unwrap();
+    assert_eq!(bills[0].amount, 5234);
+    assert!(!bills[0].closed);
+    raw["creditData"] = json!(null);
+    assert!(card_bills(&card, &raw, &[], &[]).unwrap().is_empty());
+}

@@ -127,3 +127,73 @@ fn transaction(account: &Account, v: &Value) -> Result<Entry> {
         bill_month,
     })
 }
+
+use crate::Bill;
+use chrono::{Datelike, Months};
+use std::collections::BTreeMap;
+
+fn card_bills(
+    card: &Account,
+    raw: &Value,
+    entries: &[Entry],
+    closed: &[Value],
+) -> Result<Vec<Bill>> {
+    let mut bills = BTreeMap::new();
+    for row in closed {
+        ensure!(
+            string(row, "totalAmountCurrencyCode")? == card.currency,
+            "unexpected bill currency"
+        );
+        let due = date(string(row, "dueDate")?)?;
+        let amount = minor(&row["totalAmount"])?;
+        let bill = Bill {
+            account: card.id.clone(),
+            due,
+            amount,
+            closed: true,
+        };
+        ensure!(
+            bills.insert(due.with_day(1).unwrap(), bill).is_none(),
+            "ambiguous Pluggy statement month"
+        );
+    }
+    // use the issuer's current total, which includes charges outside the requested window
+    if let Some(value) = raw["creditData"]["balanceDueDate"].as_str() {
+        let due = date(value)?;
+        let start = due.with_day(1).unwrap();
+        if card.balance > 0 {
+            bills.entry(start).or_insert(Bill {
+                account: card.id.clone(),
+                due,
+                amount: card.balance,
+                closed: false,
+            });
+        }
+        // only project later installments for which the issuer provided a cycle
+        for e in entries.iter().filter(|e| e.pending) {
+            let Some(month) = &e.bill_month else { continue };
+            let cycle: NaiveDate = format!("{month}-01").parse()?;
+            if cycle <= start {
+                continue;
+            }
+            let days = (cycle
+                .checked_add_months(Months::new(1))
+                .context("invalid cycle")?
+                - cycle)
+                .num_days() as u32;
+            let bill = bills.entry(cycle).or_insert_with(|| Bill {
+                account: card.id.clone(),
+                due: cycle.with_day(due.day().min(days)).unwrap(),
+                amount: 0,
+                closed: false,
+            });
+            if !bill.closed {
+                bill.amount = bill.amount.checked_sub(e.amount).context("bill overflow")?;
+            }
+        }
+    }
+    Ok(bills
+        .into_values()
+        .filter(|b| b.closed || b.amount > 0)
+        .collect())
+}
