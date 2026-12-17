@@ -86,7 +86,7 @@ pub(super) fn resolve<'a>(
             (unique
                 && found.next().is_none()
                 && !e.pending
-                && !e.id.starts_with("provisional:")
+                && !e.is_provisional()
                 && e.date == rule.date
                 && e.amount == signed
                 && rule.amount > 0

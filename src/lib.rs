@@ -34,6 +34,16 @@ pub struct Entry {
     pub bill_month: Option<String>,
 }
 
+impl Entry {
+    /// Prefix of IDs derived from booking details when the bank omits its reference.
+    /// Banks may assign the reference later, so these IDs are not stable.
+    pub const PROVISIONAL: &'static str = "provisional:";
+
+    pub fn is_provisional(&self) -> bool {
+        self.id.starts_with(Self::PROVISIONAL)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bill {
     pub account: String,
@@ -55,6 +65,7 @@ pub mod store;
 
 pub mod budget;
 pub mod enable;
+mod http;
 pub mod notify;
 pub mod pluggy;
 pub mod sheets;

@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+const HOST: &str = "https://api.pluggy.ai";
+const SERVICE: &str = "Pluggy";
+
 fn minor(value: &Value) -> Result<i64> {
     let repr = value
         .as_number()
@@ -93,9 +96,10 @@ fn account(alias: &str, v: &Value) -> Result<Account> {
     })
 }
 
-fn transaction(account: &Account, v: &Value) -> Result<Entry> {
+/// `provider_id` is Pluggy's own account ID, which `account.id` namespaces.
+fn transaction(account: &Account, provider_id: &str, v: &Value) -> Result<Entry> {
     ensure!(
-        account.id.rsplit(':').next() == Some(string(v, "accountId")?),
+        string(v, "accountId")? == provider_id,
         "unexpected Pluggy account"
     );
     let pending = match string(v, "status")? {
@@ -309,7 +313,7 @@ fn transactions(api: &mut impl Api, id: &str, since: Option<NaiveDate>) -> Resul
             return Ok(rows);
         }
         let next = cursor.as_str().context("invalid Pluggy cursor")?;
-        let mut url = reqwest::Url::parse("https://api.pluggy.ai/v2/transactions")?;
+        let mut url = reqwest::Url::parse(&format!("{HOST}/v2/transactions"))?;
         let params = next
             .strip_prefix('?')
             .filter(|s| !s.contains('#'))
@@ -365,7 +369,7 @@ fn collect(
             // earlier installments may still affect the current bill
             let cutoff = (account.kind == Kind::Bank).then_some(since);
             for entry in transactions(api, id, cutoff)? {
-                let entry = transaction(&account, &entry)?;
+                let entry = transaction(&account, id, &entry)?;
                 ensure!(ids.insert(entry.id.clone()), "duplicate Pluggy transaction");
                 if entry.pending || entry.date >= since {
                     entries.push(entry);
@@ -429,7 +433,7 @@ impl Config {
 impl Credentials {
     fn auth_request(&self, client: &Client) -> Result<Request> {
         client
-            .post("https://api.pluggy.ai/auth")
+            .post(format!("{HOST}/auth"))
             .json(&serde_json::json!({"clientId":self.client_id,"clientSecret":self.client_secret}))
             .build()
             .map_err(|_| anyhow::anyhow!("invalid Pluggy auth request"))
@@ -441,41 +445,23 @@ struct Pluggy {
     api_key: HeaderValue,
 }
 
-fn execute(client: &Client, request: Request) -> Result<Value> {
-    let response = client
-        .execute(request)
-        .map_err(|_| anyhow::anyhow!("Pluggy network request failed"))?;
-    ensure!(
-        response.status().is_success(),
-        "Pluggy HTTP error {}",
-        response.status().as_u16()
-    );
-    response
-        .json()
-        .map_err(|_| anyhow::anyhow!("invalid Pluggy response"))
-}
-
 impl Api for Pluggy {
     fn get(&mut self, path: &str) -> Result<Value> {
         let request = self
             .client
-            .get(format!("https://api.pluggy.ai{path}"))
+            .get(format!("{HOST}{path}"))
             .header("X-API-KEY", self.api_key.clone())
             .build()
             .map_err(|_| anyhow::anyhow!("invalid Pluggy request"))?;
-        execute(&self.client, request)
+        crate::http::json(SERVICE, &self.client, request)
     }
 }
 
 /// Read a complete snapshot or fail without publishing a partial import.
 pub fn fetch(config: &Config, since: NaiveDate) -> Result<Snapshot> {
     let credentials = config.load()?;
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("cannot initialize Pluggy client")?;
-    let auth = execute(&client, credentials.auth_request(&client)?)?;
+    let client = crate::http::client(Duration::from_secs(30))?;
+    let auth = crate::http::json(SERVICE, &client, credentials.auth_request(&client)?)?;
     let mut api_key =
         HeaderValue::from_str(string(&auth, "apiKey")?).context("invalid Pluggy API key")?;
     api_key.set_sensitive(true);
