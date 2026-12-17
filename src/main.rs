@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Days, Local, NaiveDate};
+use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use clap::{Parser, Subcommand};
-use finance::{Snapshot, budget::Budget, sheets, store::Store};
+use finance::{
+    Snapshot,
+    budget::{self, Budget},
+    enable, pluggy, sheets,
+    store::Store,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -68,6 +73,8 @@ enum Action {
 struct Settings {
     database: PathBuf,
     fixture_file: Option<PathBuf>,
+    enable: Option<enable::Config>,
+    pluggy: Option<pluggy::Config>,
     sheets: Option<sheets::Config>,
     #[serde(default)]
     budget: Budget,
@@ -90,13 +97,30 @@ impl Settings {
         if let Some(ref mut s) = settings.sheets {
             resolve(&mut s.url_file, base);
         }
+        ensure!(
+            settings.fixture_file.is_none()
+                || (settings.enable.is_none() && settings.pluggy.is_none()),
+            "fixtures cannot be combined with online providers"
+        );
+        if let Some(e) = &mut settings.enable {
+            resolve(&mut e.key_file, base);
+        }
+        if let Some(p) = &mut settings.pluggy {
+            resolve(&mut p.credentials_file, base);
+        }
         Ok(settings)
     }
-    fn fetch(&self, _since: NaiveDate) -> Result<Vec<(&'static str, Snapshot)>> {
+    fn fetch(&self, since: NaiveDate) -> Result<Vec<(&'static str, Snapshot)>> {
         let mut sources = Vec::new();
         if let Some(path) = &self.fixture_file {
             let fixture = serde_json::from_slice(&fs::read(path)?).context("invalid fixture")?;
             sources.push(("fixture", fixture));
+        }
+        if let Some(e) = &self.enable {
+            sources.push(("enable", enable::fetch(e, since)?));
+        }
+        if let Some(p) = &self.pluggy {
+            sources.push(("pluggy", pluggy::fetch(p, since)?));
         }
         ensure!(!sources.is_empty(), "no providers configured");
         Ok(sources)
@@ -153,8 +177,67 @@ fn run(cli: &Cli) -> Result<Value> {
                 ready,
                 "data stale or last sync failed, refresh before continuing"
             );
-            let _ = &conf.budget;
-            bail!("no ledger configured")
+            let sheet = conf
+                .sheets
+                .as_ref()
+                .context("missing [sheets] configuration")?;
+            let s = store.read()?;
+            match cli.command {
+                Action::Reconcile { month, apply, .. } => {
+                    let start = month
+                        .unwrap_or(today)
+                        .with_day(1)
+                        .context("invalid month")?;
+                    let end = start
+                        .checked_add_months(Months::new(1))
+                        .and_then(|d| d.pred_opt())
+                        .context("month out of range")?;
+                    let before = sheets::read(sheet, start)?;
+                    let plan = budget::plan(
+                        &s,
+                        &before.rows,
+                        &conf.budget,
+                        start,
+                        end,
+                        &store.history()?,
+                    )?;
+                    let edits = sheets::validate(&before, &plan.rows)?;
+                    if apply {
+                        ensure!(
+                            plan.review.is_empty(),
+                            "review outstanding conflicts with reconcile --dry-run before applying"
+                        );
+                        sheets::apply(sheet, &before, &plan.rows)?;
+                        store.record(&plan.matched)?;
+                    }
+                    Ok(
+                        json!({"month":start,"applied":apply,"edits":edits,"added":plan.added,"updated":plan.updated,"review":plan.review,
+                        "proposed":plan.rows.iter().filter(|r|!before.rows.contains(r)).collect::<Vec<_>>()}),
+                    )
+                }
+                Action::Forecast { until } => {
+                    ensure!(
+                        (0..=3660).contains(&(until - today).num_days()),
+                        "forecast must end within ten years"
+                    );
+                    let mut date = today.with_day(1).unwrap();
+                    let mut rows = Vec::new();
+                    while date <= until {
+                        rows.extend(sheets::read(sheet, date)?.rows);
+                        date = date
+                            .checked_add_months(Months::new(1))
+                            .context("invalid month")?;
+                    }
+                    Ok(json!(budget::forecast(
+                        &s,
+                        &rows,
+                        &conf.budget,
+                        today,
+                        until
+                    )?))
+                }
+                _ => bail!("unexpected action"),
+            }
         }
     }
 }

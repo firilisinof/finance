@@ -71,3 +71,84 @@ fn failed_refresh_keeps_data_but_blocks_writes() {
     assert_eq!(s.json(&["balances"])[0]["balance"], 30000);
     assert!(!s.run(&["reconcile", "--apply"]).status.success());
 }
+
+#[cfg(unix)]
+fn fake_sheet(s: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = s.0.path();
+    let script = dir.join("fake-gog");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+case "$2" in
+    metadata) echo '{"sheets":[{"properties":{"title":"Março 2026","sheetId":2}}]}' ;;
+    get) if test -e batch; then cat after; else cat before; fi ;;
+    batch-request) cat >batch ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        dir.join("url"),
+        "https://docs.google.com/spreadsheets/d/example/edit",
+    )
+    .unwrap();
+    let mut table = json!({"values":[["Data","Descrição","Tipo","Situação","Valor","Moeda","BRL","EUR"],[null,null,null,null,"=B7","BRL"],[null,null,null,null,"=C7","EUR"],[null,null,null,null,null,null,"=A1","=A1"]]});
+    fs::write(dir.join("before"), table.to_string()).unwrap();
+    let serial = ("2026-03-15".parse::<chrono::NaiveDate>().unwrap()
+        - "1899-12-30".parse::<chrono::NaiveDate>().unwrap())
+    .num_days();
+    table["values"][3] = json!([
+        serial,
+        "Lunch",
+        "Despesa",
+        "Confirmado",
+        4.12,
+        "EUR",
+        "=A1",
+        "=A1"
+    ]);
+    fs::write(dir.join("after"), table.to_string()).unwrap();
+    fs::write(dir.join("finance.toml"),format!("database='book.db'\nfixture_file='example.json'\n[sheets]\naccount='test@example.org'\nurl_file='url'\ngog='{}'\n",script.display())).unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn preview_then_apply_then_replay() {
+    let s = Sandbox::new();
+    fake_sheet(&s);
+    s.json(&["sync", "--since", "2026-03-01"]);
+    let mut cmd = vec!["reconcile", "--month", "2026-03-01", "--dry-run"];
+    assert_eq!(s.json(&cmd)["added"], 1);
+    assert!(!s.0.path().join("batch").exists());
+    cmd[3] = "--apply";
+    assert_eq!(s.json(&cmd)["applied"], true);
+    let request: Value =
+        serde_json::from_slice(&fs::read(s.0.path().join("batch")).unwrap()).unwrap();
+    assert_eq!(request[0]["updateCells"]["start"]["rowIndex"], 12);
+    assert_eq!(s.json(&cmd)["edits"], 0);
+}
+
+#[test]
+fn provider_secrets_are_redacted_and_mixed_fixture_is_rejected() {
+    let s = Sandbox::new();
+    let path = s.0.path().join("finance.toml");
+    let source =
+        "[enable]\napp_id='private-id'\nsessions=['private-session']\nkey_file='missing.pem'";
+    fs::write(&path, format!("database='book.db'\n{source}")).unwrap();
+    let result = s.run(&["sync"]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Enable Banking") && !error.contains("private-"),
+        "{error}"
+    );
+    fs::write(
+        &path,
+        format!("database='book.db'\nfixture_file='example.json'\n{source}"),
+    )
+    .unwrap();
+    assert!(!s.run(&["sync"]).status.success());
+}
