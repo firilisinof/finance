@@ -1,0 +1,452 @@
+use crate::{Entry, Snapshot, sheets::Row, store::History};
+use anyhow::Result;
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Budget {
+    pub cash: BTreeMap<String, i64>,
+    pub reserve: BTreeMap<String, i64>,
+    pub daily: BTreeMap<String, i64>,
+    pub exclude_accounts: Vec<String>,
+    pub transfers: Vec<String>,
+    pub card_labels: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, String>,
+}
+#[derive(Debug, Serialize, Default)]
+pub struct Plan {
+    pub rows: Vec<Row>,
+    pub review: Vec<String>,
+    pub matched: Vec<Entry>,
+    pub added: usize,
+    pub updated: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct Outlook {
+    pub currency: String,
+    pub current: i64,
+    pub lowest: i64,
+    pub low_date: NaiveDate,
+    pub remaining: i64,
+    pub closing: i64,
+}
+use crate::{Account, Kind};
+use anyhow::{Context, ensure};
+
+fn account<'a>(s: &'a Snapshot, id: &str) -> Result<&'a Account> {
+    s.accounts
+        .iter()
+        .find(|a| a.id == id)
+        .context("missing account")
+}
+fn sum(a: i64, b: i64) -> Result<i64> {
+    a.checked_add(b).context("minor unit overflow")
+}
+
+pub fn forecast(
+    s: &Snapshot,
+    rows: &[Row],
+    b: &Budget,
+    today: NaiveDate,
+    until: NaiveDate,
+) -> Result<Vec<Outlook>> {
+    ensure!(
+        until >= today && (until - today).num_days() <= 3660,
+        "forecast horizon must be within ten years"
+    );
+    let mut balances = BTreeMap::new();
+    for a in &s.accounts {
+        if a.kind == Kind::Bank && !b.exclude_accounts.contains(&a.id) {
+            let value = balances.entry(a.currency.clone()).or_insert(0);
+            *value = sum(*value, a.balance)?;
+        }
+    }
+    for (currency, &cash) in &b.cash {
+        ensure!(cash >= 0, "cash must be nonnegative");
+        let value = balances.entry(currency.clone()).or_insert(0);
+        *value = sum(*value, cash)?;
+    }
+    ensure!(!balances.is_empty(), "no balances available");
+    ensure!(
+        rows.iter()
+            .filter(|r| r.estimated)
+            .all(|r| balances.contains_key(&r.currency)),
+        "estimate lacks a starting currency balance"
+    );
+    balances
+        .into_iter()
+        .map(|(currency, current)| {
+            let daily = *b.daily.get(&currency).unwrap_or(&0);
+            let reserve = *b.reserve.get(&currency).unwrap_or(&0);
+            ensure!(
+                daily >= 0 && reserve >= 0,
+                "reserves and daily allowances must be nonnegative"
+            );
+            let (mut closing, mut lowest, mut low_date) = (current, current, today);
+            for date in today.iter_days().take_while(|d| *d <= until) {
+                closing = sum(closing, -daily)?;
+                for row in rows
+                    .iter()
+                    .filter(|r| r.estimated && r.currency == currency && r.date == date)
+                {
+                    closing = sum(closing, row.amount)?;
+                }
+                if closing < lowest {
+                    lowest = closing;
+                    low_date = date;
+                }
+            }
+            Ok(Outlook {
+                currency,
+                current,
+                lowest,
+                low_date,
+                remaining: sum(lowest, -reserve)?,
+                closing,
+            })
+        })
+        .collect()
+}
+
+fn label<'a>(b: &'a Budget, e: &'a Entry) -> &'a str {
+    b.aliases
+        .get(&e.description)
+        .unwrap_or(&e.description)
+        .trim()
+}
+
+pub fn plan(
+    s: &Snapshot,
+    old: &[Row],
+    b: &Budget,
+    from: NaiveDate,
+    until: NaiveDate,
+    history: &History,
+) -> Result<Plan> {
+    ensure!(from <= until, "invalid reconciliation window");
+    let mut p = Plan {
+        rows: old.to_vec(),
+        ..Plan::default()
+    };
+    let mut used = std::collections::HashSet::new();
+    for e in s
+        .entries
+        .iter()
+        .filter(|e| !e.pending && (from..=until).contains(&e.date))
+    {
+        let a = account(s, &e.account)?;
+        if a.kind != Kind::Bank || b.exclude_accounts.contains(&a.id) {
+            continue;
+        }
+        let currency = &a.currency;
+        let name = label(b, e);
+        let issue = || format!("{} {} {} needs review", e.date, currency, e.amount);
+        if e.amount == 0 || name.is_empty() {
+            p.review.push(issue());
+            continue;
+        }
+        if b.transfers.contains(&e.description) {
+            let pair = s
+                .entries
+                .iter()
+                .filter(|other| {
+                    !other.pending
+                        && other.account != e.account
+                        && other.amount.checked_neg() == Some(e.amount)
+                        && (other.date - e.date).num_days().abs() <= 3
+                        && b.transfers.contains(&other.description)
+                        && s.accounts.iter().any(|o| {
+                            o.id == other.account
+                                && o.kind == Kind::Bank
+                                && o.currency == *currency
+                                && !b.exclude_accounts.contains(&o.id)
+                        })
+                })
+                .count();
+            if pair != 1 {
+                p.review.push(issue());
+            }
+            continue;
+        }
+        let prior = history.get(&(e.account.clone(), e.id.clone()));
+        if prior.is_some_and(|x| x.amount != e.amount || x.date != e.date) {
+            p.review.push(issue());
+            continue;
+        }
+        let exact: Vec<_> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                !r.estimated && r.currency == *currency && r.date == e.date && r.amount == e.amount
+            })
+            .collect();
+        if !exact.is_empty() {
+            let found = if exact.len() == 1 {
+                Some(exact[0].0)
+            } else {
+                let labels: Vec<_> = exact
+                    .iter()
+                    .filter(|(_, r)| r.description == name)
+                    .collect();
+                (labels.len() == 1).then(|| labels[0].0)
+            };
+            if found.is_some_and(|i| used.insert(i)) {
+                p.matched.push(e.clone());
+            } else {
+                p.review.push(issue());
+            }
+            continue;
+        }
+        if prior.is_some()
+            || old.iter().any(|r| {
+                !r.estimated && r.currency == *currency && r.date == e.date && r.description == name
+            })
+        {
+            p.review.push(issue());
+            continue;
+        }
+        let estimates: Vec<_> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.estimated && r.currency == *currency && r.description == name)
+            .collect();
+        if let [(i, r)] = estimates.as_slice() {
+            let bill = b.card_labels.values().any(|v| v == name);
+            if !used.insert(*i)
+                || (!bill && (r.amount != e.amount || (e.date - r.date).num_days().abs() > 7))
+                || r.amount.signum() != e.amount.signum()
+            {
+                p.review.push(issue());
+                continue;
+            }
+            p.rows[*i] = Row {
+                date: e.date,
+                amount: e.amount,
+                estimated: false,
+                ..(*r).clone()
+            };
+            p.updated += 1;
+        } else if !estimates.is_empty()
+            || p.rows
+                .iter()
+                .any(|r| r.currency == *currency && r.amount == e.amount && r.date == e.date)
+        {
+            p.review.push(issue());
+            continue;
+        } else {
+            p.rows.push(Row {
+                date: e.date,
+                amount: e.amount,
+                estimated: false,
+                currency: currency.clone(),
+                description: name.into(),
+            });
+            p.added += 1;
+        }
+        p.matched.push(e.clone());
+    }
+    for bill in s.bills.iter().filter(|v| (from..=until).contains(&v.due)) {
+        let a = account(s, &bill.account)?;
+        let Some(name) = b.card_labels.get(&bill.account) else {
+            p.review.push(format!("{} unmapped card", bill.due));
+            continue;
+        };
+        let indices: Vec<_> = p
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.description == *name && r.currency == a.currency)
+            .map(|(i, _)| i)
+            .collect();
+        let value = bill.amount.checked_neg().context("invalid bill amount")?;
+        match indices.as_slice() {
+            [i] if !p.rows[*i].estimated => {
+                if bill.closed && p.rows[*i].amount != value {
+                    p.review.push(format!("{} paid amount differs", bill.due));
+                }
+            }
+            [i] if value < 0 => {
+                let r = &mut p.rows[*i];
+                if r.amount != value || r.date != bill.due {
+                    r.amount = value;
+                    r.date = bill.due;
+                    p.updated += 1;
+                }
+            }
+            [] if value < 0 => {
+                p.rows.push(Row {
+                    date: bill.due,
+                    description: name.clone(),
+                    amount: value,
+                    currency: a.currency.clone(),
+                    estimated: true,
+                });
+                p.added += 1;
+            }
+            _ => p
+                .review
+                .push(format!("{} ambiguous or empty bill", bill.due)),
+        }
+    }
+    p.rows.sort_by_key(|r| std::cmp::Reverse(r.date));
+    Ok(p)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Account, Bill, Kind};
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 1, d).unwrap()
+    }
+    fn row(d: u32, label: &str, value: i64) -> Row {
+        Row {
+            description: label.into(),
+            date: day(d),
+            amount: value,
+            estimated: true,
+            currency: "EUR".into(),
+        }
+    }
+    fn sample() -> Snapshot {
+        Snapshot {
+            accounts: vec![Account {
+                id: "a".into(),
+                kind: Kind::Bank,
+                currency: "EUR".into(),
+                balance: 10000,
+                name: "first".into(),
+            }],
+            entries: vec![Entry {
+                id: "1".into(),
+                account: "a".into(),
+                date: day(4),
+                amount: -1500,
+                pending: false,
+                bill_month: None,
+                description: "Gym".into(),
+            }],
+            bills: vec![],
+        }
+    }
+    #[test]
+    fn lowest_balance_precedes_income_and_cash_counts_once() -> Result<()> {
+        let mut b = Budget::default();
+        b.cash.insert("EUR".into(), 500);
+        b.daily.insert("EUR".into(), 100);
+        b.reserve.insert("EUR".into(), 2000);
+        let rows = [
+            row(4, "Rent", -8000),
+            row(5, "Stipend", 10000),
+            Row {
+                estimated: false,
+                ..row(4, "Gym", -1500)
+            },
+        ];
+        let f = forecast(&sample(), &rows, &b, day(3), day(6))?;
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].current, f[0].lowest, f[0].remaining, f[0].closing),
+            (10500, 2300, 300, 12100)
+        );
+        Ok(())
+    }
+    #[test]
+    fn updates_estimate_preserving_label_and_replay() -> Result<()> {
+        let mut b = Budget::default();
+        b.aliases.insert("Gym".into(), "Monthly fee".into());
+        let s = sample();
+        let p = plan(
+            &s,
+            &[row(6, "Monthly fee", -1500)],
+            &b,
+            day(1),
+            day(31),
+            &History::new(),
+        )?;
+        assert_eq!((p.added, p.updated, p.matched.len()), (0, 1, 1));
+        assert_eq!(
+            p.rows[0],
+            Row {
+                estimated: false,
+                ..row(4, "Monthly fee", -1500)
+            }
+        );
+        let again = plan(&s, &p.rows, &b, day(1), day(31), &History::new())?;
+        assert_eq!((again.added, again.updated), (0, 0));
+        assert_eq!(again.rows, p.rows);
+        Ok(())
+    }
+    #[test]
+    fn ignores_pending_cards_and_same_currency_transfer_pairs() -> Result<()> {
+        let mut s = sample();
+        s.accounts.push(Account {
+            id: "b".into(),
+            ..s.accounts[0].clone()
+        });
+        s.accounts.push(Account {
+            id: "cc".into(),
+            kind: Kind::Card,
+            ..s.accounts[0].clone()
+        });
+        s.entries[0].description = "transfer".into();
+        s.entries.push(Entry {
+            account: "b".into(),
+            amount: 1500,
+            ..s.entries[0].clone()
+        });
+        s.entries.push(Entry {
+            account: "cc".into(),
+            ..s.entries[0].clone()
+        });
+        s.entries.push(Entry {
+            id: "2".into(),
+            pending: true,
+            ..s.entries[0].clone()
+        });
+        s.bills.push(Bill {
+            account: "cc".into(),
+            due: day(18),
+            amount: 1700,
+            closed: false,
+        });
+        let mut b = Budget::default();
+        b.transfers.push("transfer".into());
+        b.card_labels.insert("cc".into(), "Card".into());
+        let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        assert_eq!(p.rows, vec![row(18, "Card", -1700)]);
+        assert!(p.review.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn manual_description_and_amount_conflicts_are_preserved() -> Result<()> {
+        let mut s = sample();
+        let old = Row {
+            estimated: false,
+            ..row(4, "My label", -1500)
+        };
+        let p = plan(
+            &s,
+            std::slice::from_ref(&old),
+            &Budget::default(),
+            day(1),
+            day(31),
+            &History::new(),
+        )?;
+        assert_eq!(p.rows, vec![old.clone()]);
+        let hist = History::from([(("a".into(), "1".into()), s.entries[0].clone())]);
+        s.entries[0].amount = -1510;
+        let p = plan(
+            &s,
+            std::slice::from_ref(&old),
+            &Budget::default(),
+            day(1),
+            day(31),
+            &hist,
+        )?;
+        assert_eq!(p.rows, vec![old]);
+        assert!(!p.review.is_empty());
+        Ok(())
+    }
+}
