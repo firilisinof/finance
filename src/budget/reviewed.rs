@@ -15,8 +15,18 @@ pub struct Reviewed {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    Transfer { debit: Reference, credit: Reference },
+    Transfer {
+        debit: Reference,
+        credit: Reference,
+    },
     Receipts(Vec<Receipt>),
+    FinancedBill {
+        debit: Reference,
+        card: String,
+        due: NaiveDate,
+        statement: i64,
+        payment_label: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -35,6 +45,16 @@ struct Reference {
 
 type Key<'a> = (&'a str, &'a str);
 
+impl Reviewed {
+    pub fn financing(&self) -> Option<(&str, NaiveDate, i64)> {
+        let Action::FinancedBill { due, statement, .. } = &self.action else {
+            return None;
+        };
+        (self.amount > 0 && *statement > self.amount)
+            .then(|| (self.currency.as_str(), *due, *statement - self.amount))
+    }
+}
+
 impl Reference {
     fn key(&self) -> Key<'_> {
         (&self.account, &self.id)
@@ -48,7 +68,8 @@ pub(super) fn resolve<'a>(
     until: NaiveDate,
     p: &mut Plan,
     used: &mut HashSet<usize>,
-) -> HashSet<Key<'a>> {
+) -> (HashSet<Key<'a>>, HashSet<usize>) {
+    let mut financed = HashSet::new();
     let mut claimed = HashSet::new();
     for rule in b
         .reviewed
@@ -82,6 +103,56 @@ pub(super) fn resolve<'a>(
                 if debit.account == credit.account || sent.is_none() || received.is_none() {
                     p.review
                         .push(format!("{} reviewed transfer no longer matches", rule.date));
+                }
+            }
+            Action::FinancedBill {
+                debit,
+                card,
+                due,
+                statement,
+                payment_label,
+            } => {
+                let sent = rule.amount.checked_neg().and_then(|n| verify(debit, n));
+                let bills: Vec<_> = s
+                    .bills
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.account == *card && v.due == *due)
+                    .collect();
+                let payments: Vec<_> = p
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.currency == rule.currency && r.description == *payment_label)
+                    .collect();
+                if let Some(e) = sent
+                    && (from..=until).contains(due)
+                    && s.accounts.iter().any(|a| {
+                        a.id == *card && a.kind == Kind::Card && a.currency == rule.currency
+                    })
+                    && let Some(label) = b.card_labels.get(card)
+                    && !p.rows.iter().any(|r| {
+                        r.date == *due && r.currency == rule.currency && r.description == *label
+                    })
+                    && let [(bill_index, bill)] = bills.as_slice()
+                    && bill.closed
+                    && !bill.needs_review
+                    && bill.amount == *statement
+                    && *statement > rule.amount
+                    && !payment_label.trim().is_empty()
+                    && !b.tagged_cash(&rule.currency, payment_label)
+                    && let [(row_index, row)] = payments.as_slice()
+                    && row.date == *due
+                    && !row.estimated
+                    && row.amount == e.amount
+                    && used.insert(*row_index)
+                    && financed.insert(*bill_index)
+                {
+                    p.matched.push(e.clone());
+                } else {
+                    p.review.push(format!(
+                        "{due} financed statement or payment needs verification"
+                    ));
                 }
             }
             Action::Receipts(receipts) => {
@@ -132,5 +203,5 @@ pub(super) fn resolve<'a>(
             }
         }
     }
-    claimed
+    (claimed, financed)
 }

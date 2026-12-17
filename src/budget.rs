@@ -196,7 +196,7 @@ pub fn plan(
         ..Plan::default()
     };
     let mut used = std::collections::HashSet::new();
-    let claimed = reviewed::resolve(s, b, from, until, &mut p, &mut used);
+    let (claimed, financed) = reviewed::resolve(s, b, from, until, &mut p, &mut used);
     for e in s
         .entries
         .iter()
@@ -332,7 +332,10 @@ pub fn plan(
                 .push(format!("{} card has unassigned pending charges", card.name));
         }
     }
-    for bill in s.bills.iter().filter(|v| (from..=until).contains(&v.due)) {
+    for (i, bill) in s.bills.iter().enumerate() {
+        if financed.contains(&i) || !(from..=until).contains(&bill.due) {
+            continue;
+        }
         if bill.needs_review {
             p.review
                 .push(format!("{} statement total needs verification", bill.due));
@@ -646,6 +649,76 @@ mod tests {
         assert!(!check(&s, &[])?.review.is_empty());
         Ok(())
     }
+    #[test]
+    fn financed_bill_needs_exact_evidence_and_keeps_later_bills() -> Result<()> {
+        let mut s = sample();
+        s.accounts.push(Account {
+            id: "cc".into(),
+            kind: Kind::Card,
+            ..s.accounts[0].clone()
+        });
+        s.bills.push(Bill {
+            account: "cc".into(),
+            due: day(5),
+            amount: 3400,
+            closed: true,
+            needs_review: false,
+        });
+        let b: Budget = toml::from_str(
+            r#"
+            [card_labels]
+            cc="Card"
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.financed_bill.debit={account="a",id="1"}
+            action.financed_bill.card="cc"
+            action.financed_bill.due="2026-01-05"
+            action.financed_bill.statement=3400
+            action.financed_bill.payment_label="Card (partial)"
+        "#,
+        )?;
+        let paid = confirmed(5, "Card (partial)", -1500);
+        let check =
+            |s: &Snapshot, rows: &[Row]| plan(s, rows, &b, day(1), day(31), &History::new());
+        let rows = std::slice::from_ref(&paid);
+        let p = check(&s, rows)?;
+        assert!(p.review.is_empty());
+        assert_eq!(p.rows, rows);
+        assert_eq!(p.matched, s.entries);
+        assert_eq!((p.added, p.updated), (0, 0));
+        assert_eq!(
+            forecast(&s, &p.rows, &b, day(6), day(31))?[0].remaining,
+            10000
+        );
+        for conflict in [
+            vec![],
+            vec![row(5, "Card (partial)", -1500)],
+            vec![confirmed(5, "Card (partial)", -1400)],
+            vec![paid.clone(), paid.clone()],
+            vec![paid.clone(), row(5, "Card", -3400)],
+        ] {
+            assert!(!check(&s, &conflict)?.review.is_empty());
+        }
+        let mut changed = s.clone();
+        changed.entries[0].pending = true;
+        assert!(!check(&changed, rows)?.review.is_empty());
+        changed = s.clone();
+        changed.bills[0].amount += 1;
+        assert!(!check(&changed, rows)?.review.is_empty());
+        changed.bills.clear();
+        assert!(!check(&changed, rows)?.review.is_empty());
+        s.bills.push(s.bills[0].clone());
+        assert!(!check(&s, rows)?.review.is_empty());
+        s.bills[1].due = day(25);
+        s.bills[1].amount = 600;
+        let later = check(&s, rows)?;
+        assert!(later.review.is_empty());
+        assert_eq!(later.rows, [row(25, "Card", -600), paid]);
+        Ok(())
+    }
+
     #[test]
     fn ignores_pending_cards_and_same_currency_transfer_pairs() -> Result<()> {
         let mut s = sample();

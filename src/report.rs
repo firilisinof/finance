@@ -27,6 +27,14 @@ fn amount(n: i64) -> String {
     format!("{}{}.{:02}", if n < 0 { "-" } else { "" }, v / 100, v % 100)
 }
 
+fn financing_note(rule: &budget::Reviewed, today: NaiveDate) -> Option<String> {
+    let (currency, due, principal) = rule.financing()?;
+    (due <= today).then(|| format!(
+        "\n{currency} {} financed on the {due} statement. Forecast excludes any installments and fees missing from later bills or estimates.",
+        amount(principal)
+    ))
+}
+
 pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) -> Result<Value> {
     let sheet = conf
         .sheets
@@ -159,6 +167,11 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
                 "\n{name} expected balance may include pending activity."
             ));
         }
+        for rule in &conf.budget.reviewed {
+            if let Some(note) = financing_note(rule, today) {
+                summary.push_str(&note);
+            }
+        }
         if approved {
             for (before, plan) in changes {
                 sheets::apply(sheet, &before, &plan.rows)?;
@@ -183,6 +196,27 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_qualifies_financed_principal_without_guessing_installments() {
+        let reviewed: budget::Reviewed = toml::from_str(
+            r#"
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.financed_bill.debit={account="a",id="1"}
+            action.financed_bill.card="cc"
+            action.financed_bill.due="2026-01-05"
+            action.financed_bill.statement=3400
+            action.financed_bill.payment_label="Card (partial)"
+        "#,
+        )
+        .unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        assert_eq!(financing_note(&reviewed, due.pred_opt().unwrap()), None);
+        let note = financing_note(&reviewed, due).unwrap();
+        assert!(note.contains("EUR 19.00 financed") && note.contains("installments and fees"));
+    }
+
     #[test]
     fn report_intervals_end_before_the_stipend_and_clamp_at_budget_end() {
         let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();

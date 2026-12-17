@@ -94,6 +94,22 @@ action.receipts = [
 
 Finance omits the paired transfer and keeps each receipt once. Missing or changed records, provisional IDs, and conflicting sheet entries return to review. Keep these rules encrypted with the budget.
 
+If you financed the remainder of a closed statement, link the partial payment to its confirmed sheet row. The bank debit and the due date must fall in the same budget month. The row must have the exact payment label, amount and due date.
+
+```toml
+[[budget.reviewed]]
+date = "2026-03-04"
+currency = "EUR"
+amount = 1500
+action.financed_bill.debit = { account = "account-a", id = "payment" }
+action.financed_bill.card = "pluggy:bank:example-id"
+action.financed_bill.due = "2026-03-05"
+action.financed_bill.statement = 3400
+action.financed_bill.payment_label = "Fatura Example (partial)"
+```
+
+Only that statement is skipped. Daily reports show the original financed principal while the rule is configured. Keep estimates for upcoming installments and fees until they appear on later statements.
+
 ### Cash recorded on the sheet
 
 To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
