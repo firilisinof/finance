@@ -52,3 +52,4 @@ pub mod store;
 pub mod sheets;
 pub mod budget;
 pub mod pluggy;
+pub mod enable;
