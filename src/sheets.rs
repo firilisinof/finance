@@ -253,6 +253,10 @@ fn sorted(rows: &[Row]) -> Vec<Row> {
 }
 
 fn changes(month: &Month, after: &[Row]) -> Result<Vec<Value>> {
+    ensure!(
+        month.rows.len() == month.positions.len(),
+        "source snapshot was modified, re-read the month"
+    );
     let capacity = month.grid.as_array().unwrap().len() - 3;
     ensure!(after.len() <= capacity, "monthly helper range is full");
     if after == month.rows {

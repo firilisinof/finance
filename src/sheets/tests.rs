@@ -339,3 +339,10 @@ fn rejects_malformed_payload() {
     std::fs::write(fake.root.path().join("grid"), "[]").unwrap();
     assert!(read(&fake.config, date()).is_err());
 }
+
+#[test]
+fn rejects_mutated_source_snapshot_without_panicking() {
+    let mut m = sample(grid()).unwrap();
+    m.rows.push(extra());
+    assert!(validate(&m, &m.rows[..1]).is_err());
+}
