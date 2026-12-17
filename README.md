@@ -4,17 +4,31 @@ Finance imports personal bank data into SQLite and reconciles it with an editabl
 
 ## Try it locally
 
-Use a private working directory. The example uses synthetic data and needs no credentials.
+The example uses synthetic data and needs no credentials. Copy it to a private working directory, because the database is created next to the configuration.
 
 ```sh
-nix build
 nix develop
-cargo test --locked
-cargo run -- --config examples/fixture.toml sync --since 2026-03-01
-cargo run -- --config examples/fixture.toml transactions --json
+dir="$(mktemp -d)" && cp examples/* "$dir"
+cargo run -- --config "$dir/fixture.toml" sync --since 2026-03-01
+cargo run -- --config "$dir/fixture.toml" transactions --json
 ```
 
-`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. Add a failing test before implementing a change. Use fake transports and invented data in tests.
+`nix build` builds the package and `nix flake check` also runs its tests. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development checks and test conventions and [docs/architecture.md](docs/architecture.md) for the module layout and invariants.
+
+## Commands
+
+| Command | Purpose | Needs a sync today | May write |
+|---|---|---|---|
+| `sync [--since DATE]` | Refresh bank history from every configured provider | no | SQLite |
+| `status`, `connections` | Readiness and last refresh per source | no | no |
+| `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
+| `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet with `--apply` |
+| `estimate --date --amount --currency --description [--apply]` | Add one planned row | no | sheet with `--apply` |
+| `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet with `--apply`, Telegram with `--notify` |
+| `forecast --until DATE` | Balances projected to a date | yes | no |
+| `authorize --bank --country --redirect --output` | Interactive Enable Banking consent | no | the output file |
+
+Add `--json` for machine-readable output. Commands that sync or may write refuse to run while another one holds the lock on `<database>.lock`. "Today" is the local date of the machine, so run `sync` and the budget commands on the same calendar day.
 
 ## Configuration
 
@@ -35,7 +49,7 @@ credentials_file = "pluggy.json"
 max_age_hours = 48
 ```
 
-- [Enable Banking](https://enablebanking.com/docs/api/linked-accounts) requires a personal restricted application, linked accounts and separate account-information consent. Start with an empty sessions array. In a private terminal run `finance authorize --bank N26 --country DE --redirect https://localhost:9000/callback --output /private/path/session`. Supply the bank name, country and exact registered callback for your account. Paste the browser's full return URL at the hidden prompt. The command checks state and writes the new session ID to a new owner-only file. Put it in the encrypted sessions list. Repeat for each bank and renew expired sessions. Keep private keys, callback URLs and session IDs out of logs.
+- [Enable Banking](https://enablebanking.com/docs/api/linked-accounts) requires a personal restricted application, linked accounts and separate account-information consent. An empty sessions array is enough for `finance authorize`, but `sync` needs at least one session. In a private terminal run `finance authorize --bank N26 --country DE --redirect https://localhost:9000/callback --output /private/path/session`. Supply the bank name, country and exact registered callback for your account. Paste the browser's full return URL at the hidden prompt. The command checks state and writes the new session ID to a new owner-only file. Put it in the encrypted sessions list. Repeat for each bank and renew expired sessions. Keep private keys, callback URLs and session IDs out of logs.
 - When a linked bank returns a separate account outside the budget currencies, set `exclude_currencies = ["USD"]` under `[enable]` to omit that currency. Finance checks the balance currency before reading transactions. Mixed-currency responses and unsupported currencies without an explicit exclusion still stop the import.
 - Finance prefers booked balances, then available balances. When the bank supplies only an expected balance (`XPCD`), the daily report flags it because it can include pending activity.
 - [Meu Pluggy](https://docs.pluggy.ai/en/docs/guides/meu-pluggy-personal-use) requires the personal connector and one item ID per authorized institution. The credentials file holds JSON such as `{"clientId":"demo","clientSecret":"demo","items":{"bank":"demo-item"}}`. Recheck IDs after consent renewal. Finance refuses stale or partial refreshes.
@@ -125,7 +139,7 @@ Record one confirmed positive opening entry named `Cash` on that date. Tag subse
 1. Run `finance sync` with the bank config. The default overlap is 45 days. Use `--since YYYY-MM-DD` for a different start. A failed refresh blocks reconciliation while retaining cached history. Check `connections`, `status`, `balances`, `transactions --since YYYY-MM-DD` and `bills --open`. The open amounts are provisional. Missing dates, unsupported currencies, missing references and account set changes require review.
 2. With the budget config, run `finance reconcile --dry-run --json`. Pass `--month 2026-03-01` to select another month. For a planned expense try `finance estimate --date 2027-03-12 --currency EUR --amount=-35000 --description Hotel`. Inspect the result. Add `--apply` to write. An estimate can be added independently of a bank sync.
 3. Use `finance forecast --until 2027-08-31` or `finance daily --json` for all horizons. Daily includes the previous month during the first week, then the current and upcoming tabs through the configured end or last tab. Each projection starts from bank balances plus cash. It applies estimated movements and daily allowances, includes overdue expenses in the loaded months, then subtracts the reserve from the lowest projected balance. Negative remaining amounts indicate a projected shortfall. The stipend prefix selects the next estimated income for the first horizon.
-4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in `{"bot_token":"example","chat_id":"123"}`. Review items suppress daily writes and forecasts. A delivery timeout is ambiguous. Check the chat before retrying.
+4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in a JSON file such as `{"bot_token":"123456:example-token","chat_id":"123"}`. The token must have the `<bot id>:<key>` form, and the chat is a numeric ID or an `@channel` name. Review items suppress daily writes and forecasts. A delivery timeout is ambiguous. Check the chat before retrying.
 
 Finance expects Portuguese month tabs like `Março 2026`, headers `Data, Descrição, Tipo, Situação, Valor, Moeda, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. It writes only A through F, newest first. Simple arithmetic and fixed-date NETWORKDAYS formulas are preserved. For calculated amounts only, Finance accepts decimal noise within one ten-millionth of a cent. Other expressions and edits to formula amounts require manual review.
 
