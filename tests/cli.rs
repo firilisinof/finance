@@ -21,6 +21,8 @@ impl Sandbox {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_finance"))
             .env_clear()
+            // the fake gog needs coreutils from the Nix sandbox
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .args([
                 "--config",
                 self.0.path().join("finance.toml").to_str().unwrap(),
