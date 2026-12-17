@@ -4,6 +4,9 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod reviewed;
+pub use reviewed::Reviewed;
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Budget {
@@ -13,6 +16,7 @@ pub struct Budget {
     pub daily: BTreeMap<String, i64>,
     pub exclude_accounts: Vec<String>,
     pub transfers: Vec<String>,
+    pub reviewed: Vec<Reviewed>,
     pub card_labels: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, String>,
 }
@@ -192,11 +196,15 @@ pub fn plan(
         ..Plan::default()
     };
     let mut used = std::collections::HashSet::new();
+    let claimed = reviewed::resolve(s, b, from, until, &mut p, &mut used);
     for e in s
         .entries
         .iter()
         .filter(|e| !e.pending && (from..=until).contains(&e.date))
     {
+        if claimed.contains(&(e.account.as_str(), e.id.as_str())) {
+            continue;
+        }
         let a = account(s, &e.account)?;
         if a.kind != Kind::Bank || b.exclude_accounts.contains(&a.id) {
             continue;
@@ -523,6 +531,119 @@ mod tests {
         let again = plan(&s, &p.rows, &b, day(1), day(31), &History::new())?;
         assert_eq!((again.added, again.updated), (0, 0));
         assert_eq!(again.rows, p.rows);
+        Ok(())
+    }
+    #[test]
+    fn reviewed_transfer_skips_only_the_specified_pair() -> Result<()> {
+        let mut s = sample();
+        s.accounts.push(Account {
+            id: "b".into(),
+            ..s.accounts[0].clone()
+        });
+        s.entries.push(Entry {
+            account: "b".into(),
+            amount: 1500,
+            ..s.entries[0].clone()
+        });
+        s.entries.push(Entry {
+            id: "conversion".into(),
+            amount: 1500,
+            description: "Conversion".into(),
+            ..s.entries[0].clone()
+        });
+        let b: Budget = toml::from_str(
+            r#"
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.transfer.debit={account="a", id="1"}
+            action.transfer.credit={account="b", id="1"}
+        "#,
+        )?;
+        let existing = [confirmed(4, "Converted money", 1500)];
+        let check = |s: &Snapshot| plan(s, &existing, &b, day(1), day(31), &History::new());
+        let p = check(&s)?;
+        assert!(p.review.is_empty());
+        assert_eq!(p.rows, existing);
+        assert_eq!(p.matched.len(), 1);
+        assert_eq!(p.matched[0].id, "conversion");
+        s.entries[1].amount = 1300;
+        assert!(!check(&s)?.review.is_empty());
+        s.entries[1].amount = 1500;
+        s.entries[1].pending = true;
+        assert!(!check(&s)?.review.is_empty());
+        s.entries.remove(1);
+        assert!(!check(&s)?.review.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn reviewed_receipts_remain_separate_and_replay_once() -> Result<()> {
+        let mut s = sample();
+        s.accounts.push(Account {
+            id: "b".into(),
+            ..s.accounts[0].clone()
+        });
+        s.entries[0].amount = 1234;
+        s.entries.push(Entry {
+            account: "b".into(),
+            ..s.entries[0].clone()
+        });
+        let b: Budget = toml::from_str(
+            r#"
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1234
+            action.receipts=[
+              {reference={account="a", id="1"}, label="Shared bill (A)"},
+              {reference={account="b", id="1"}, label="Shared bill (B)"}
+            ]
+        "#,
+        )?;
+        let check = |s: &Snapshot, old: &[Row]| plan(s, old, &b, day(1), day(31), &History::new());
+        let expense = confirmed(3, "Store", -4000);
+        let p = check(&s, std::slice::from_ref(&expense))?;
+        assert!(p.review.is_empty());
+        assert_eq!((p.added, p.matched.len()), (2, 2));
+        assert_eq!(
+            p.rows,
+            vec![
+                confirmed(4, "Shared bill (A)", 1234),
+                confirmed(4, "Shared bill (B)", 1234),
+                expense
+            ]
+        );
+        let replay = check(&s, &p.rows)?;
+        assert!(replay.review.is_empty());
+        assert_eq!((replay.added, replay.updated), (0, 0));
+        assert_eq!(check(&s, &p.rows[..1])?.added, 1);
+        assert!(
+            !check(&s, &[confirmed(4, "Manual payment", 1234)])?
+                .review
+                .is_empty()
+        );
+        assert!(
+            !check(&s, &[confirmed(4, "Shared bill (B)", 1200)])?
+                .review
+                .is_empty()
+        );
+        assert!(
+            !check(&s, &[p.rows[0].clone(), p.rows[0].clone()])?
+                .review
+                .is_empty()
+        );
+        let unreviewed = plan(
+            &s,
+            &[],
+            &Budget::default(),
+            day(1),
+            day(31),
+            &History::new(),
+        )?;
+        assert!(!unreviewed.review.is_empty());
+        s.entries[1].amount = 3000;
+        assert!(!check(&s, &[])?.review.is_empty());
         Ok(())
     }
     #[test]

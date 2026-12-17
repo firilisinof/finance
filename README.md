@@ -70,6 +70,30 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
 
+### Reviewed transactions
+
+For a confirmed same-day transfer or separate payments of the same amount, record the exact account and transaction references in the private ledger configuration. Amounts are positive minor units. Use distinct labels for the receipts.
+
+```toml
+[[budget.reviewed]]
+date = "2026-03-01"
+currency = "EUR"
+amount = 2500
+action.transfer.debit = { account = "account-a", id = "outgoing" }
+action.transfer.credit = { account = "account-b", id = "incoming" }
+
+[[budget.reviewed]]
+date = "2026-03-02"
+currency = "EUR"
+amount = 1200
+action.receipts = [
+  { reference = { account = "account-a", id = "first" }, label = "Shared bill (A)" },
+  { reference = { account = "account-b", id = "second" }, label = "Shared bill (B)" },
+]
+```
+
+Finance omits the paired transfer and keeps each receipt once. Missing or changed records, provisional IDs, and conflicting sheet entries return to review. Keep these rules encrypted with the budget.
+
 ### Cash recorded on the sheet
 
 To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
