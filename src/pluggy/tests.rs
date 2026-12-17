@@ -116,3 +116,81 @@ fn missing_forecast_uses_only_the_reported_current_invoice() {
     raw["creditData"] = json!(null);
     assert!(card_bills(&card, &raw, &[], &[]).unwrap().is_empty());
 }
+
+use std::collections::VecDeque;
+struct FakeApi(VecDeque<(&'static str, Value)>);
+impl Api for FakeApi {
+    fn get(&mut self, path: &str) -> Result<Value> {
+        let (expected, reply) = self.0.pop_front().unwrap();
+        assert_eq!(path, expected);
+        Ok(reply)
+    }
+}
+
+#[test]
+fn follows_provider_cursor_and_checks_all_accounts() {
+    let mut second = purchase();
+    second["id"] = json!("t2");
+    let mut bank = account_json();
+    bank["type"] = json!("BANK");
+    bank["id"] = json!("a2");
+    let mut api = FakeApi(VecDeque::from([
+        ("/items/i1", current_item()),
+        (
+            "/accounts?itemId=i1&page=1",
+            json!({"page":1,"totalPages":2,"results":[account_json()]}),
+        ),
+        (
+            "/accounts?itemId=i1&page=2",
+            json!({"page":2,"totalPages":2,"results":[bank]}),
+        ),
+        (
+            "/v2/transactions?accountId=a1&dateFrom=2026-02-01",
+            json!({"results":[purchase()],"next":"?accountId=a1&after=abc%3D"}),
+        ),
+        (
+            "/v2/transactions?accountId=a1&after=abc%3D",
+            json!({"results":[second],"next":null}),
+        ),
+        (
+            "/bills?accountId=a1&page=1",
+            json!({"page":1,"totalPages":0,"results":[]}),
+        ),
+        (
+            "/v2/transactions?accountId=a2&dateFrom=2026-02-01",
+            json!({"results":[],"next":null}),
+        ),
+    ]));
+    let now = "2026-03-02T00:00:00Z".parse().unwrap();
+    let result = collect(
+        &mut api,
+        &BTreeMap::from([("bank".into(), "i1".into())]),
+        "2026-02-01".parse().unwrap(),
+        now,
+        48,
+    )
+    .unwrap();
+    assert_eq!(result.entries.len(), 2);
+    assert_eq!(result.accounts.len(), 2);
+    assert_eq!(result.bills.len(), 1);
+    assert!(api.0.is_empty());
+}
+
+#[test]
+fn rejects_broken_or_foreign_cursors() {
+    for cursor in [
+        "https://example.com",
+        "?accountId=a2&after=ab",
+        "?accountId=a1&after=abc",
+    ] {
+        let reply = json!({"results":[],"next":cursor});
+        let mut api = FakeApi(VecDeque::from([
+            (
+                "/v2/transactions?accountId=a1&dateFrom=2026-02-01",
+                reply.clone(),
+            ),
+            ("/v2/transactions?accountId=a1&after=abc", reply),
+        ]));
+        assert!(transactions(&mut api, "a1", "2026-02-01".parse().unwrap()).is_err());
+    }
+}

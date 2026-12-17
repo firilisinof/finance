@@ -197,3 +197,121 @@ fn card_bills(
         .filter(|b| b.closed || b.amount > 0)
         .collect())
 }
+
+use crate::Snapshot;
+use std::collections::BTreeSet;
+
+trait Api {
+    fn get(&mut self, path: &str) -> Result<Value>;
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn results(page: &mut Value) -> Result<Vec<Value>> {
+    match page["results"].take() {
+        Value::Array(v) => Ok(v),
+        _ => anyhow::bail!("missing Pluggy page results"),
+    }
+}
+
+fn pages(api: &mut impl Api, query: &str) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for number in 1..=1000 {
+        let mut page = api.get(&format!("{query}&page={number}"))?;
+        let count = page["totalPages"]
+            .as_u64()
+            .context("missing Pluggy page count")?;
+        ensure!(
+            page["page"] == number && number <= count.max(1),
+            "invalid Pluggy page number"
+        );
+        rows.extend(results(&mut page)?);
+        if number >= count {
+            return Ok(rows);
+        }
+    }
+    anyhow::bail!("too many Pluggy pages")
+}
+
+fn transactions(api: &mut impl Api, id: &str, since: NaiveDate) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut query = format!("?accountId={id}&dateFrom={since}");
+    for _ in 0..1000 {
+        ensure!(seen.insert(query.clone()), "repeated Pluggy cursor");
+        let mut page = api.get(&format!("/v2/transactions{query}"))?;
+        rows.extend(results(&mut page)?);
+        let cursor = page.get("next").context("missing Pluggy cursor")?;
+        if cursor.is_null() {
+            return Ok(rows);
+        }
+        let next = cursor.as_str().context("invalid Pluggy cursor")?;
+        let mut url = reqwest::Url::parse("https://api.pluggy.ai/v2/transactions")?;
+        let params = next
+            .strip_prefix('?')
+            .filter(|s| !s.contains('#'))
+            .context("invalid Pluggy next query")?;
+        url.set_query(Some(params));
+        let mut account_ids = url.query_pairs().filter(|(k, _)| k == "accountId");
+        ensure!(
+            account_ids.next().is_some_and(|(_, v)| v == id)
+                && account_ids.next().is_none()
+                && url
+                    .query_pairs()
+                    .any(|(k, v)| k == "after" && !v.is_empty()),
+            "unexpected Pluggy cursor scope"
+        );
+        query = next.to_owned();
+    }
+    anyhow::bail!("too many Pluggy cursors")
+}
+
+fn collect(
+    api: &mut impl Api,
+    items: &BTreeMap<String, String>,
+    since: NaiveDate,
+    now: DateTime<Utc>,
+    max_age: u32,
+) -> Result<Snapshot> {
+    let mut snapshot = Snapshot::default();
+    let mut account_ids = BTreeSet::new();
+    for (alias, item) in items {
+        let item_status = api.get(&format!("/items/{item}"))?;
+        check_item(&item_status, now, max_age)
+            .with_context(|| format!("check Pluggy connection {alias}"))?;
+        let accounts = pages(api, &format!("/accounts?itemId={item}"))?;
+        ensure!(
+            !accounts.is_empty(),
+            "no Pluggy accounts available for {alias}"
+        );
+        for raw in accounts {
+            let id = string(&raw, "id")?;
+            ensure!(
+                valid_id(id) && account_ids.insert(id.to_owned()),
+                "invalid or duplicate Pluggy account"
+            );
+            let account = account(alias, &raw)?;
+            let mut ids = BTreeSet::new();
+            let mut entries = Vec::new();
+            for entry in transactions(api, id, since)? {
+                let entry = transaction(&account, &entry)?;
+                ensure!(ids.insert(entry.id.clone()), "duplicate Pluggy transaction");
+                entries.push(entry);
+            }
+            if account.kind == Kind::Card {
+                let closed = pages(api, &format!("/bills?accountId={id}"))?;
+                snapshot
+                    .bills
+                    .extend(card_bills(&account, &raw, &entries, &closed)?);
+            }
+            snapshot.accounts.push(account);
+            snapshot.entries.extend(entries);
+        }
+    }
+    Ok(snapshot)
+}
