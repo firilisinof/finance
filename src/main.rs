@@ -31,6 +31,37 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Interactively authorize a personal Enable Banking session
+    Authorize {
+        #[arg(long)]
+        bank: String,
+        #[arg(long)]
+        country: String,
+        #[arg(long)]
+        redirect: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Add a single planned amount in signed minor units. Defaults to preview
+    Estimate {
+        #[arg(long)]
+        date: NaiveDate,
+        #[arg(long, allow_hyphen_values = true)]
+        amount: i64,
+        #[arg(long)]
+        currency: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Check current and upcoming tabs, report spending room, optionally write or send
+    Daily {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        notify: bool,
+    },
     /// Last refresh per source
     Connections,
     /// Refresh the local bank history without writing to Sheets
@@ -76,6 +107,9 @@ struct Settings {
     enable: Option<enable::Config>,
     pluggy: Option<pluggy::Config>,
     sheets: Option<sheets::Config>,
+    telegram_file: Option<PathBuf>,
+    stipend_label: Option<String>,
+    planning_end: Option<NaiveDate>,
     #[serde(default)]
     budget: Budget,
 }
@@ -108,6 +142,9 @@ impl Settings {
         if let Some(p) = &mut settings.pluggy {
             resolve(&mut p.credentials_file, base);
         }
+        if let Some(t) = &mut settings.telegram_file {
+            resolve(t, base);
+        }
         Ok(settings)
     }
     fn fetch(&self, since: NaiveDate) -> Result<Vec<(&'static str, Snapshot)>> {
@@ -129,6 +166,68 @@ impl Settings {
 fn run(cli: &Cli) -> Result<Value> {
     let conf = Settings::load(&cli.config)?;
     let today = Local::now().date_naive();
+    match &cli.command {
+        Action::Authorize {
+            bank,
+            country,
+            redirect,
+            output,
+        } => {
+            let cfg = conf
+                .enable
+                .as_ref()
+                .context("missing [enable] configuration")?;
+            enable::onboard(cfg, bank, country, redirect, output)?;
+            return Ok(json!({"session_saved":true}));
+        }
+        Action::Estimate {
+            date,
+            amount,
+            currency,
+            description,
+            apply,
+        } => {
+            ensure!(
+                *amount != 0
+                    && matches!(currency.as_str(), "EUR" | "BRL")
+                    && !description.trim().is_empty(),
+                "invalid estimate"
+            );
+            let sheet = conf
+                .sheets
+                .as_ref()
+                .context("missing [sheets] configuration")?;
+            let before = sheets::read(sheet, *date)?;
+            let mut rows = before.rows.clone();
+            let item = sheets::Row {
+                date: *date,
+                amount: *amount,
+                currency: currency.clone(),
+                description: description.clone(),
+                estimated: true,
+            };
+            if rows.contains(&item) {
+                return Ok(json!({"edits":0,"applied":false}));
+            }
+            ensure!(
+                !rows.iter().any(|r| r.date == item.date
+                    && r.currency == item.currency
+                    && r.description == item.description),
+                "similar row exists, review it first"
+            );
+            rows.push(item);
+            let edits = sheets::validate(&before, &rows)?;
+            if *apply {
+                sheets::apply(sheet, &before, &rows)?;
+            }
+            return Ok(json!({"edits":edits,"applied":apply}));
+        }
+        Action::Daily { notify: true, .. } => ensure!(
+            conf.telegram_file.is_some(),
+            "missing Telegram configuration"
+        ),
+        _ => {}
+    }
     if !matches!(cli.command, Action::Sync { .. }) {
         ensure!(conf.database.is_file(), "run finance sync first");
     }
@@ -147,6 +246,20 @@ fn run(cli: &Cli) -> Result<Value> {
             Ok(
                 json!({"date":today,"sources":sources.len(),"accounts":s.accounts.len(),"entries":s.entries.len(),"bills":s.bills.len()}),
             )
+        }
+        Action::Daily { apply, notify } => {
+            let value = if ready {
+                report::daily(&conf, &mut store, today, apply)
+            } else {
+                bail!("data stale or last sync failed, refresh before continuing")
+            }?;
+            if notify {
+                finance::notify::send(
+                    conf.telegram_file.as_ref().unwrap(),
+                    value["summary"].as_str().context("missing summary")?,
+                )?;
+            }
+            Ok(value)
         }
         Action::Status => Ok(json!({"ready":ready,"refreshed":dates})),
         Action::Connections => Ok(Value::Array(
@@ -278,3 +391,5 @@ fn main() {
         }
     }
 }
+
+mod report;

@@ -247,6 +247,18 @@ pub fn plan(
         }
         p.matched.push(e.clone());
     }
+    for card in s.accounts.iter().filter(|a| a.kind == Kind::Card) {
+        if s.entries.iter().any(|e| {
+            e.account == card.id
+                && e.pending
+                && !s.bills.iter().any(|v| {
+                    v.account == card.id && Some(v.due.format("%Y-%m").to_string()) == e.bill_month
+                })
+        }) {
+            p.review
+                .push(format!("{} card has unassigned pending charges", card.name));
+        }
+    }
     for bill in s.bills.iter().filter(|v| (from..=until).contains(&v.due)) {
         let a = account(s, &bill.account)?;
         let Some(name) = b.card_labels.get(&bill.account) else {
@@ -448,5 +460,75 @@ mod tests {
         assert_eq!(p.rows, vec![old]);
         assert!(!p.review.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod coverage {
+    use super::*;
+    #[test]
+    fn missing_pending_invoice_is_a_review_item() {
+        let mut s = Snapshot::default();
+        s.accounts.push(Account {
+            id: "cc".into(),
+            kind: Kind::Card,
+            name: "card".into(),
+            currency: "BRL".into(),
+            balance: 6300,
+        });
+        s.entries.push(Entry {
+            id: "id".into(),
+            account: "cc".into(),
+            amount: -5200,
+            date: "2026-01-11".parse().unwrap(),
+            pending: true,
+            description: "test".into(),
+            bill_month: None,
+        });
+        let p = plan(
+            &s,
+            &[],
+            &Budget::default(),
+            "2026-01-01".parse().unwrap(),
+            "2026-01-31".parse().unwrap(),
+            &History::new(),
+        )
+        .unwrap();
+        assert_eq!(p.review.len(), 1);
+    }
+    #[test]
+    fn incomplete_transfer_and_new_description_held() {
+        let mut s = Snapshot::default();
+        s.accounts.push(Account {
+            id: "bank".into(),
+            kind: Kind::Bank,
+            name: "bank".into(),
+            currency: "EUR".into(),
+            balance: 6300,
+        });
+        s.entries.push(Entry {
+            id: "id".into(),
+            account: "bank".into(),
+            amount: -5200,
+            date: "2026-01-11".parse().unwrap(),
+            pending: false,
+            description: "wire".into(),
+            bill_month: None,
+        });
+        let b = Budget {
+            transfers: vec!["wire".into()],
+            ..Budget::default()
+        };
+        let p = plan(
+            &s,
+            &[],
+            &b,
+            "2026-01-01".parse().unwrap(),
+            "2026-01-31".parse().unwrap(),
+            &History::new(),
+        )
+        .unwrap();
+        assert_eq!(p.review.len(), 1);
+        assert!(p.rows.is_empty());
     }
 }

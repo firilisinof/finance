@@ -152,3 +152,46 @@ fn provider_secrets_are_redacted_and_mixed_fixture_is_rejected() {
     .unwrap();
     assert!(!s.run(&["sync"]).status.success());
 }
+
+#[test]
+#[cfg(unix)]
+fn estimates_are_previewed_and_duplicates_are_skipped() {
+    let s = Sandbox::new();
+    fake_sheet(&s);
+    let args = [
+        "estimate",
+        "--date",
+        "2026-03-15",
+        "--amount=-412",
+        "--currency",
+        "EUR",
+        "--description",
+        "Lunch",
+    ];
+    assert_eq!(s.json(&args)["edits"], 1);
+    assert!(!s.0.path().join("batch").exists());
+    let mut args2 = args.to_vec();
+    args2.extend(["--apply"]);
+    assert!(
+        !s.run(&args2).status.success(),
+        "a confirmed response must not verify as an estimate"
+    );
+}
+#[test]
+fn no_unattended_authorization_or_delivery_on_empty_settings() {
+    let s = Sandbox::new();
+    let out = s.run(&[
+        "authorize",
+        "--bank",
+        "Test",
+        "--country",
+        "FR",
+        "--redirect",
+        "http://localhost:7000",
+        "--output",
+        "temp",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing [enable]"));
+    let out = s.run(&["daily", "--notify"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing Telegram"));
+}

@@ -1,0 +1,154 @@
+use crate::{Settings, Store};
+use anyhow::{Context, Result, ensure};
+use chrono::{Datelike, Months, NaiveDate};
+use finance::{budget, sheets};
+use serde_json::{Value, json};
+
+fn horizons(
+    today: NaiveDate,
+    end: NaiveDate,
+    next: Option<NaiveDate>,
+) -> Vec<(&'static str, NaiveDate)> {
+    let mut result = Vec::new();
+    if let Some(d) = next.filter(|d| *d > today && *d <= end) {
+        result.push(("Before stipend", d.pred_opt().unwrap()));
+    }
+    if let Some(d) = today
+        .checked_add_months(Months::new(3))
+        .filter(|d| *d < end)
+    {
+        result.push(("Three months", d));
+    }
+    result.push(("Budget end", end));
+    result
+}
+fn amount(n: i64) -> String {
+    let v = n.unsigned_abs();
+    format!("{}{}.{:02}", if n < 0 { "-" } else { "" }, v / 100, v % 100)
+}
+
+pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) -> Result<Value> {
+    let sheet = conf
+        .sheets
+        .as_ref()
+        .context("missing [sheets] configuration")?;
+    let tabs = sheets::list_months(sheet)?;
+    let end = conf
+        .planning_end
+        .or_else(|| tabs.last()?.checked_add_months(Months::new(1))?.pred_opt())
+        .context("no budget horizon")?;
+    ensure!(
+        (0..=3660).contains(&(end - today).num_days()),
+        "invalid budget end date"
+    );
+    let current = today.with_day(1).unwrap();
+    let mut month = current;
+    if today.day() <= 7
+        && let Some(previous) = current.checked_sub_months(Months::new(1))
+        && tabs.contains(&previous)
+    {
+        month = previous;
+    }
+    let snapshot = store.read()?;
+    let history = store.history()?;
+    let mut changes = vec![];
+    let mut reviews = std::collections::BTreeSet::new();
+    let mut planned = vec![];
+    let mut added = 0;
+    let mut updated = 0;
+    while month <= end {
+        let next = month
+            .checked_add_months(Months::new(1))
+            .context("invalid date")?;
+        let before = sheets::read(sheet, month)?;
+        let plan = budget::plan(
+            &snapshot,
+            &before.rows,
+            &conf.budget,
+            month,
+            next.pred_opt().unwrap(),
+            &history,
+        )?;
+        sheets::validate(&before, &plan.rows)?;
+        reviews.extend(plan.review.clone());
+        planned.extend(plan.rows.clone());
+        added += plan.added;
+        updated += plan.updated;
+        changes.push((before, plan));
+        month = next;
+    }
+    let next = conf.stipend_label.as_ref().and_then(|label| {
+        planned
+            .iter()
+            .filter(|r| {
+                r.estimated && r.amount > 0 && r.date > today && r.description.starts_with(label)
+            })
+            .map(|r| r.date)
+            .min()
+    });
+    let mut summary = format!("Finance {today}");
+    let mut forecasts = Vec::new();
+    let approved = apply && reviews.is_empty();
+    if reviews.is_empty() {
+        summary.push_str(&format!(
+            "\n{} • {added} new, {updated} updated",
+            if approved { "Applied" } else { "Preview" }
+        ));
+        for (i, (label, date)) in horizons(today, end, next).into_iter().enumerate() {
+            let values = budget::forecast(&snapshot, &planned, &conf.budget, today, date)?;
+            if i == 0 {
+                summary.push_str(&format!(
+                    "\nNow  {}",
+                    values
+                        .iter()
+                        .map(|f| format!("{} {}", f.currency, amount(f.current)))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
+            }
+            summary.push_str(&format!(
+                "\n{label} ({date})  {}",
+                values
+                    .iter()
+                    .map(|f| format!("{} {}", f.currency, amount(f.remaining)))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ));
+            forecasts.push(json!({"label":label,"until":date,"balances":values}));
+        }
+        if approved {
+            for (before, plan) in changes {
+                sheets::apply(sheet, &before, &plan.rows)?;
+                store.record(&plan.matched)?;
+            }
+        }
+    } else {
+        summary.push_str(&format!(
+            "\n{} items need review. No writes or forecast.",
+            reviews.len()
+        ));
+    }
+    Ok(
+        json!({"date":today,"summary":summary,"review":reviews,"added":added,"updated":updated,"applied":approved,"forecasts":forecasts}),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn report_intervals_end_before_the_stipend_and_clamp_at_budget_end() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let next = NaiveDate::from_ymd_opt(2026, 1, 16).unwrap();
+        let periods = horizons(start, end, Some(next));
+        assert_eq!(
+            periods,
+            vec![
+                ("Before stipend", next.pred_opt().unwrap()),
+                ("Three months", "2026-04-01".parse().unwrap()),
+                ("Budget end", end)
+            ]
+        );
+        assert_eq!(horizons(start, next, None), vec![("Budget end", next)]);
+    }
+}
