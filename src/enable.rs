@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use crate::{Account, Entry, Kind, Snapshot};
 
+mod onboard;
+pub use onboard::onboard;
+
 #[derive(Deserialize)]
 pub struct Config {
     pub app_id: String,
