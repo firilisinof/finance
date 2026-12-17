@@ -78,8 +78,8 @@ impl Store {
                 ensure!(tx.execute("INSERT INTO account VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE source=excluded.source",
                     params![a.id,source,serde_json::to_string(a)?])?==1,"account source changed");
                 tx.execute(
-                    "DELETE FROM movement WHERE account=?1 AND pending AND posted>=?2",
-                    params![a.id, since.to_string()],
+                    "DELETE FROM movement WHERE account=?1 AND pending AND (posted>=?2 OR ?3)",
+                    params![a.id, since.to_string(), a.kind == crate::Kind::Card],
                 )?;
                 tx.execute(
                     "DELETE FROM bill WHERE account=?1 AND due>=?2",
@@ -225,4 +225,33 @@ mod tests {
         assert_eq!(db.read()?, s);
         Ok(())
     }
+}
+
+#[test]
+fn old_card_installments_do_not_survive_cancellation() -> Result<()> {
+    let mut store = Store::open(":memory:".as_ref())?;
+    let mut s = Snapshot::default();
+    s.accounts.push(crate::Account {
+        id: "card".into(),
+        kind: crate::Kind::Card,
+        name: "card".into(),
+        currency: "BRL".into(),
+        balance: 5500,
+    });
+    let then: NaiveDate = "2026-01-03".parse()?;
+    let now = then.succ_opt().unwrap();
+    s.entries.push(Entry {
+        id: "id".into(),
+        account: "card".into(),
+        amount: -5200,
+        date: then,
+        pending: true,
+        description: "test".into(),
+        bill_month: Some("2026-08".into()),
+    });
+    store.save("pluggy", then, then, &s)?;
+    s.entries.clear();
+    store.save("pluggy", now, now, &s)?;
+    assert!(store.read()?.entries.is_empty());
+    Ok(())
 }

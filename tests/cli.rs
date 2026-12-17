@@ -243,3 +243,13 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     );
     assert!(!dir.join("batch").exists());
 }
+
+#[test]
+fn sync_declines_to_overlap_a_ledger_job() {
+    let s = Sandbox::new();
+    let lock = fs::File::create(s.0.path().join("book.db.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let o = s.run(&["sync"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already running"));
+}

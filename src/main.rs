@@ -166,6 +166,31 @@ impl Settings {
 fn run(cli: &Cli) -> Result<Value> {
     let conf = Settings::load(&cli.config)?;
     let today = Local::now().date_naive();
+    // serialize refreshes and sheet writes across the read-check-apply sequence
+    let _guard = if matches!(
+        cli.command,
+        Action::Sync { .. }
+            | Action::Reconcile { .. }
+            | Action::Daily { .. }
+            | Action::Forecast { .. }
+            | Action::Estimate { .. }
+    ) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut path = conf.database.as_os_str().to_owned();
+        path.push(".lock");
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o660)
+            .open(path)
+            .context("cannot open the Finance lock")?;
+        file.try_lock()
+            .context("another finance job is already running")?;
+        Some(file)
+    } else {
+        None
+    };
     match &cli.command {
         Action::Authorize {
             bank,
