@@ -53,3 +53,4 @@ pub mod sheets;
 pub mod budget;
 pub mod pluggy;
 pub mod enable;
+pub mod notify;
