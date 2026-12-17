@@ -1,0 +1,187 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn selects_only_monthly_tabs_and_sorts_by_date() {
+    let metadata = json!({"sheets":[
+        {"properties":{"title":"Março 2027","sheetId":12}},
+        {"properties":{"title":"Visão Geral","sheetId":0}},
+        {"properties":{"title":"Dezembro 2026","sheetId":25}}
+    ]});
+    let months = tabs(&metadata).unwrap();
+    assert_eq!(months.len(), 2);
+    assert_eq!(
+        months.first_key_value().unwrap().0.to_string(),
+        "2026-12-01"
+    );
+    assert_eq!(months.last_key_value().unwrap().1.id, 12);
+}
+
+fn date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+}
+
+#[test]
+fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
+    let mut input = json!([46357, "Grocery", "Despesa", "Confirmado", 3.13, "EUR"]);
+    let expense = decode(date(), &input).unwrap();
+    assert_eq!(
+        expense,
+        Row {
+            date: date(),
+            description: "Grocery".into(),
+            amount: -313,
+            currency: "EUR".into(),
+            estimated: false
+        }
+    );
+    input[2] = json!("Receita");
+    input[3] = json!("Estimado");
+    input[5] = json!("BRL");
+    let income = decode(date(), &input).unwrap();
+    assert!(income.estimated);
+    assert_eq!(income.amount, 313);
+    assert_eq!(income.currency, "BRL");
+    for (column, bad) in [
+        (0, json!(46356)),
+        (0, json!(46357.5)),
+        (1, json!("")),
+        (2, json!("refund")),
+        (3, json!("pending")),
+        (4, json!(0.505)),
+        (4, json!("3.13")),
+        (4, json!(-1)),
+        (5, json!("USD")),
+    ] {
+        let mut row = input.clone();
+        row[column] = bad;
+        assert!(decode(date(), &row).is_err());
+    }
+}
+
+fn grid() -> Value {
+    json!([
+        [
+            "Data",
+            "Descrição",
+            "Tipo",
+            "Situação",
+            "Valor",
+            "Moeda",
+            "BRL",
+            "EUR"
+        ],
+        [null, "carry A", null, null, "=A1", "BRL"],
+        [null, "carry B", null, null, "=B1", "EUR"],
+        [
+            46357, "Food", "Despesa", "Estimado", "=5-1.10", "EUR", "=A1", "=A1"
+        ],
+        ["", "", "", "", "", "", "=A1", "=A1"]
+    ])
+}
+fn sample(values: Value) -> Result<Month> {
+    parse(
+        "synthetic".into(),
+        Tab {
+            id: 25,
+            title: "Dezembro 2026".into(),
+        },
+        date(),
+        values,
+        Some(&json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]])),
+    )
+}
+
+#[test]
+fn accepts_bounded_grid_and_retains_manual_formula() {
+    let month = sample(grid()).unwrap();
+    assert_eq!(month.rows.len(), 1);
+    assert_eq!(month.rows[0].amount, -390);
+    assert_eq!(month.grid[3][4], "=5-1.10");
+    for (r, c, bad) in [
+        (0, 1, json!("NO")),
+        (4, 7, json!("")),
+        (3, 4, json!("=A1")),
+        (4, 1, json!("orphan")),
+        (3, 1, json!("other")),
+    ] {
+        let mut raw = grid();
+        raw[r][c] = bad;
+        assert!(sample(raw).is_err());
+    }
+}
+
+fn extra() -> Row {
+    Row {
+        date: date().succ_opt().unwrap(),
+        description: "=HYPERLINK(1)".into(),
+        amount: -902,
+        currency: "BRL".into(),
+        estimated: false,
+    }
+}
+
+#[test]
+fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
+    let month = sample(grid()).unwrap();
+    assert!(changes(&month, &month.rows).unwrap().is_empty());
+    let mut rows = month.rows.clone();
+    rows.push(extra());
+    let batch = changes(&month, &rows).unwrap();
+    assert_eq!(batch.len(), 2);
+    let insert = &batch[0]["updateCells"];
+    assert_eq!(
+        insert["start"],
+        json!({"sheetId":25,"rowIndex":12,"columnIndex":0})
+    );
+    assert_eq!(insert["fields"], "userEnteredValue");
+    let cells = &insert["rows"][0]["values"];
+    assert_eq!(cells.as_array().unwrap().len(), 6);
+    assert_eq!(
+        cells[1]["userEnteredValue"],
+        json!({"stringValue":"=HYPERLINK(1)"})
+    );
+    assert_eq!(cells[4]["userEnteredValue"]["numberValue"], json!(9.02));
+    assert_eq!(
+        batch[1]["updateCells"]["rows"][0]["values"][4]["userEnteredValue"]["formulaValue"],
+        "=5-1.10"
+    );
+    rows.push(extra());
+    assert!(changes(&month, &rows).is_err());
+    rows.truncate(1);
+    rows[0].amount -= 20;
+    assert!(changes(&month, &rows).is_err());
+    assert!(changes(&month, &[]).is_err());
+}
+
+#[test]
+fn does_not_overwrite_manual_confirmations_or_rename_estimates() {
+    let mut source = grid();
+    source[3][4] = json!(2);
+    let m = sample(source.clone()).unwrap();
+    let mut rows = m.rows.clone();
+    rows[0].estimated = false;
+    rows[0].amount = -301;
+    assert_eq!(changes(&m, &rows).unwrap().len(), 1);
+    rows[0].description = "Different".into();
+    assert!(changes(&m, &rows).is_err());
+    source[3][3] = json!("Confirmado");
+    assert!(changes(&sample(source).unwrap(), &rows).is_err());
+}
+
+#[test]
+fn url_file_accepts_only_sheet_links() {
+    assert_eq!(
+        spreadsheet_id("https://docs.google.com/spreadsheets/d/book_01-A/edit#gid=11\n").unwrap(),
+        "book_01-A"
+    );
+    for invalid in [
+        "",
+        "http://docs.google.com/spreadsheets/d/a",
+        "https://evil/d/a",
+        "https://docs.google.com/spreadsheets/d/-flag",
+        "https://docs.google.com/spreadsheets/d/",
+    ] {
+        assert!(spreadsheet_id(invalid).is_err());
+    }
+}
