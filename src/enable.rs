@@ -200,6 +200,88 @@ fn collect(
     Ok(snapshot)
 }
 
+use jsonwebtoken::Header;
+use serde::Deserialize;
+use std::path::PathBuf;
+#[derive(Deserialize)]
+pub struct Config {
+    pub app_id: String,
+    pub key_file: PathBuf,
+    #[serde(default)]
+    pub sessions: Vec<String>,
+}
+
+use jsonwebtoken::{Algorithm, EncodingKey, encode};
+use reqwest::blocking::{Client, RequestBuilder};
+use std::time::Duration;
+
+const HOST: &str = "https://api.enablebanking.com";
+
+fn signature_parts(id: &str, now: i64) -> (Header, Value) {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(id.into());
+    (
+        header,
+        json!({"iss":"enablebanking.com","aud":"api.enablebanking.com","iat":now,"exp":now+300}),
+    )
+}
+
+struct Api {
+    client: Client,
+    app_id: String,
+    key: EncodingKey,
+}
+
+impl Api {
+    fn new(cfg: &Config) -> Result<Self> {
+        identifier(&cfg.app_id)?;
+        let pem = std::fs::read(&cfg.key_file)
+            .map_err(|_| anyhow::anyhow!("could not read Enable Banking key"))?;
+        let key = EncodingKey::from_rsa_pem(&pem)
+            .map_err(|_| anyhow::anyhow!("invalid Enable Banking RSA key"))?;
+        let client = Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("Enable Banking client initialization failed")?;
+        Ok(Self {
+            client,
+            app_id: cfg.app_id.clone(),
+            key,
+        })
+    }
+    fn send(&self, request: RequestBuilder) -> Result<Value> {
+        let (header, claims) = signature_parts(&self.app_id, Utc::now().timestamp());
+        let token = encode(&header, &claims, &self.key)
+            .map_err(|_| anyhow::anyhow!("could not sign Enable Banking request"))?;
+        // Never propagate URLs with session IDs, API error bodies or request payloads.
+        let response = request
+            .bearer_auth(token)
+            .send()
+            .map_err(|_| anyhow::anyhow!("Enable Banking network error"))?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "Enable Banking failed with HTTP {status}"
+        );
+        response
+            .json()
+            .map_err(|_| anyhow::anyhow!("invalid Enable Banking response"))
+    }
+}
+
+pub fn fetch(cfg: &Config, since: NaiveDate) -> Result<Snapshot> {
+    ensure!(
+        !cfg.sessions.is_empty(),
+        "configure an Enable Banking session"
+    );
+    let api = Api::new(cfg)?;
+    collect(&cfg.sessions, since, Utc::now(), |path, query| {
+        api.send(api.client.get(format!("{HOST}{path}")).query(query))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +418,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn short_lived_rsa_application_token() {
+        let (header, claims) = signature_parts("test-id", 100);
+        assert_eq!(header.kid.as_deref(), Some("test-id"));
+        assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+        assert_eq!(header.typ.as_deref(), Some("JWT"));
+        assert_eq!(
+            claims,
+            json!({"iss":"enablebanking.com","aud":"api.enablebanking.com","iat":100,"exp":400})
+        );
+    }
+    #[test]
+    fn fail_before_network_without_a_valid_key_or_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            app_id: "example".into(),
+            key_file: temp.path().join("private-path"),
+            sessions: Vec::new(),
+        };
+        let date = "2026-03-01".parse().unwrap();
+        assert!(
+            fetch(&cfg, date)
+                .unwrap_err()
+                .to_string()
+                .contains("session")
+        );
+        cfg.sessions.push("test-consent".to_owned());
+        for _ in 0..2 {
+            let error = format!("{:#}", fetch(&cfg, date).unwrap_err());
+            for secret in ["test-consent", "private-path", "SECRET"] {
+                assert!(!error.contains(secret));
+            }
+            std::fs::write(&cfg.key_file, b"SECRET").unwrap();
+        }
     }
 }
