@@ -74,6 +74,7 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
                 .context("invalid cash month")?;
         }
     }
+    let mut provisional = 0;
     let mut added = 0;
     let mut updated = 0;
     while month <= end {
@@ -92,6 +93,11 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
         sheets::validate(&before, &plan.rows)?;
         reviews.extend(plan.review.clone());
         planned.extend(plan.rows.clone());
+        provisional += plan
+            .matched
+            .iter()
+            .filter(|e| e.id.starts_with("provisional:"))
+            .count();
         added += plan.added;
         updated += plan.updated;
         changes.push((before, plan));
@@ -136,6 +142,23 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
             ));
             forecasts.push(json!({"label":label,"until":date,"balances":values}));
         }
+        let expected: std::collections::BTreeSet<_> = snapshot
+            .accounts
+            .iter()
+            .filter(|a| a.expected_balance && !conf.budget.exclude_accounts.contains(&a.id))
+            .map(|a| a.name.as_str())
+            .collect();
+        for bank in expected {
+            let name = if bank.len() <= 48 && bank.chars().all(|c| c.is_alphanumeric() || c == ' ')
+            {
+                bank
+            } else {
+                "Bank"
+            };
+            summary.push_str(&format!(
+                "\n{name} expected balance may include pending activity."
+            ));
+        }
         if approved {
             for (before, plan) in changes {
                 sheets::apply(sheet, &before, &plan.rows)?;
@@ -148,8 +171,13 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
             reviews.len()
         ));
     }
+    if provisional > 0 {
+        summary.push_str(&format!(
+            "\nReview transactions without a bank reference ({provisional})."
+        ));
+    }
     Ok(
-        json!({"date":today,"summary":summary,"review":reviews,"added":added,"updated":updated,"applied":approved,"forecasts":forecasts}),
+        json!({"date":today,"summary":summary,"provisional":provisional,"review":reviews,"added":added,"updated":updated,"applied":approved,"forecasts":forecasts}),
     )
 }
 #[cfg(test)]

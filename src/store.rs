@@ -81,6 +81,13 @@ impl Store {
                     "DELETE FROM movement WHERE account=?1 AND pending AND (posted>=?2 OR ?3)",
                     params![a.id, since.to_string(), a.kind == crate::Kind::Card],
                 )?;
+                // rebuild provisional entries from this refresh if a bank assigns references later
+                if *source == "enable" {
+                    tx.execute(
+                        "DELETE FROM movement WHERE account=?1 AND posted>=?2 AND id GLOB 'provisional:*'",
+                        params![a.id, since.to_string()],
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM bill WHERE account=?1 AND due>=?2",
                     params![a.id, since.to_string()],
@@ -181,6 +188,7 @@ mod tests {
                 currency: "EUR".into(),
                 kind: Kind::Bank,
                 balance: 12345,
+                expected_balance: false,
             }],
             entries: vec![Entry {
                 id: "one".into(),
@@ -193,6 +201,28 @@ mod tests {
             }],
             bills: vec![],
         }
+    }
+    #[test]
+    fn provisional_reference_is_replaced_within_the_overlap_only() -> Result<()> {
+        let mut db = Store::open(":memory:".as_ref())?;
+        let mut s = sample();
+        let d = s.entries[0].date;
+        s.entries[0].pending = false;
+        s.entries[0].id = "provisional:sample".into();
+        db.save("enable", d, d, &s)?;
+        let mut fresh = s.clone();
+        fresh.entries.clear();
+        db.save(
+            "enable",
+            d.succ_opt().unwrap(),
+            d.succ_opt().unwrap(),
+            &fresh,
+        )?;
+        assert_eq!(db.read()?, s);
+        s.entries[0].id = "final".into();
+        db.save("enable", d, d, &s)?;
+        assert_eq!(db.read()?, s);
+        Ok(())
     }
     #[test]
     fn replay_updates_pending_and_keeps_history() -> Result<()> {
@@ -237,6 +267,7 @@ fn old_card_installments_do_not_survive_cancellation() -> Result<()> {
         name: "card".into(),
         currency: "BRL".into(),
         balance: 5500,
+        expected_balance: false,
     });
     let then: NaiveDate = "2026-01-03".parse()?;
     let now = then.succ_opt().unwrap();

@@ -89,6 +89,7 @@ fn account(alias: &str, v: &Value) -> Result<Account> {
         currency: currency.into(),
         kind,
         balance: minor(&v["balance"])?,
+        expected_balance: false,
     })
 }
 

@@ -17,6 +17,8 @@ pub struct Account {
     pub currency: String,
     pub kind: Kind,
     pub balance: i64,
+    #[serde(default)]
+    pub expected_balance: bool,
 }
 
 /// Positive for inflows, negative for spending. IDs are unique per account.

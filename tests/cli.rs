@@ -228,7 +228,13 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
             .replace("Março 2026", &format!("{name} {}", now.year())),
     )
     .unwrap();
-    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"test","balance":30000,"currency":"EUR"},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
+    let mut before: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
+    before["values"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([null, null, null, null, null, null, "=A1", "=A1"]));
+    fs::write(dir.join("before"), before.to_string()).unwrap();
+    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"N26","balance":30000,"currency":"EUR","expected_balance":true},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[{"id":"provisional:sample","account":"demo","pending":false,"date":now,"description":"Book","amount":-314}],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
     fs::write(dir.join("example.json"), data.to_string()).unwrap();
     let config = dir.join("finance.toml");
     let full = format!(
@@ -239,6 +245,19 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     s.json(&["sync"]);
     let report = s.json(&["daily"]);
     assert_eq!(report["forecasts"][0]["balances"][0]["remaining"], 23000);
+    assert_eq!(report["provisional"], 1);
+    assert!(
+        report["summary"]
+            .as_str()
+            .unwrap()
+            .contains("without a bank reference (1)")
+    );
+    assert!(
+        report["summary"]
+            .as_str()
+            .unwrap()
+            .contains("N26 expected balance")
+    );
     assert_eq!(
         s.json(&["forecast", "--until", &now.to_string()])[0]["remaining"],
         23000

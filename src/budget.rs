@@ -398,6 +398,7 @@ mod tests {
                 kind: Kind::Bank,
                 currency: "EUR".into(),
                 balance: 10000,
+                expected_balance: false,
                 name: "first".into(),
             }],
             entries: vec![Entry {
@@ -614,6 +615,7 @@ mod coverage {
             name: "card".into(),
             currency: "BRL".into(),
             balance: 6300,
+            expected_balance: false,
         });
         s.entries.push(Entry {
             id: "id".into(),
@@ -644,6 +646,7 @@ mod coverage {
             name: "bank".into(),
             currency: "EUR".into(),
             balance: 6300,
+            expected_balance: false,
         });
         s.entries.push(Entry {
             id: "id".into(),
