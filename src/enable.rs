@@ -16,6 +16,102 @@ fn minor(value: &str) -> Result<i64> {
         .map_err(|_| anyhow::anyhow!("Enable Banking amount out of range"))
 }
 
+use crate::{Account, Entry, Kind};
+use chrono::NaiveDate;
+use serde_json::{Value, json};
+
+use anyhow::{Context, bail};
+
+fn field<'a>(item: &'a Value, key: &str) -> Result<&'a str> {
+    item[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("invalid or missing Enable Banking {key}"))
+}
+
+fn list<'a>(item: &'a Value, key: &str) -> Result<&'a [Value]> {
+    item[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .with_context(|| format!("missing Enable Banking {key} list"))
+}
+
+fn account(bank: &str, hash: &str, body: &Value) -> Result<Account> {
+    let balances = list(body, "balances")?;
+    let mut currency = None;
+    for balance in balances {
+        let c = field(&balance["balance_amount"], "currency")?;
+        ensure!(
+            matches!(c, "EUR" | "BRL"),
+            "unsupported Enable Banking currency"
+        );
+        ensure!(
+            currency.replace(c).is_none_or(|old| old == c),
+            "inconsistent account currencies"
+        );
+    }
+    let currency = currency.context("missing balances")?;
+    for kind in ["ITBD", "CLBD", "ITAV", "CLAV"] {
+        let mut matches = balances.iter().filter(|b| b["balance_type"] == kind);
+        if let Some(balance) = matches.next() {
+            ensure!(matches.next().is_none(), "ambiguous Enable Banking balance");
+            return Ok(Account {
+                id: format!("enable:{hash}:{currency}"),
+                name: bank.to_owned(),
+                currency: currency.into(),
+                kind: Kind::Bank,
+                balance: minor(field(&balance["balance_amount"], "amount")?)?,
+            });
+        }
+    }
+    bail!("no usable Enable Banking balance")
+}
+
+fn booked(account: &Account, tx: &Value) -> Result<Option<Entry>> {
+    match field(tx, "status")? {
+        "PDNG" => return Ok(None),
+        "BOOK" => (),
+        _ => bail!("unexpected Enable Banking transaction status"),
+    }
+    let amount = &tx["transaction_amount"];
+    ensure!(
+        field(amount, "currency")? == account.currency,
+        "unexpected transaction currency"
+    );
+    let value = minor(field(amount, "amount")?)?;
+    ensure!(value >= 0, "negative unsigned transaction amount");
+    let (amount, party) = match field(tx, "credit_debit_indicator")? {
+        "DBIT" => (-value, "creditor"),
+        "CRDT" => (value, "debtor"),
+        _ => bail!("invalid debit or credit indicator"),
+    };
+    let details = tx["remittance_information"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let description = if details.trim().is_empty() {
+        field(&tx[party], "name")
+            .unwrap_or("Bank transaction")
+            .to_owned()
+    } else {
+        details
+    };
+    Ok(Some(Entry {
+        id: field(tx, "entry_reference")?.to_owned(),
+        account: account.id.clone(),
+        date: field(tx, "booking_date")?
+            .parse::<NaiveDate>()
+            .context("invalid booking date")?,
+        amount,
+        description,
+        pending: false,
+        bill_month: None,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,5 +130,54 @@ mod tests {
         for invalid in ["", "+2", "1.001", "0.", "1e2", ".1", "92233720368547758.08"] {
             assert!(minor(invalid).is_err());
         }
+    }
+
+    fn balances() -> Value {
+        json!({"balances":[
+            {"balance_type":"ITAV","balance_amount":{"currency":"EUR","amount":"5.01"}},
+            {"balance_type":"CLBD","balance_amount":{"currency":"EUR","amount":"7.02"}},
+            {"balance_type":"ITBD","balance_amount":{"currency":"EUR","amount":"8.03"}}
+        ]})
+    }
+    fn debit() -> Value {
+        json!({"status":"BOOK", "entry_reference":"entry1", "transaction_id":"temporary", "credit_debit_indicator":"DBIT",
+            "booking_date":"2026-03-01", "transaction_date":"2026-02-28",
+            "transaction_amount":{"amount":"12.01","currency":"EUR"},
+            "remittance_information":["Shop", "purchase"]})
+    }
+    #[test]
+    fn prefer_current_booked_balance_and_stable_identifier() {
+        let a = account("Example", "stable", &balances()).unwrap();
+        assert_eq!(a.id, "enable:stable:EUR");
+        assert_eq!(a.balance, 803);
+        let mut bad = balances();
+        bad["balances"][2]["balance_amount"]["currency"] = json!("BRL");
+        assert!(account("Example", "stable", &bad).is_err());
+        assert!(account("Example", "stable", &json!({"balances":[]})).is_err());
+    }
+    #[test]
+    fn posted_transactions_have_immutable_references_sign_and_booking_date() {
+        let a = Account {
+            id: "bank".into(),
+            kind: Kind::Bank,
+            currency: "EUR".into(),
+            name: "Example".into(),
+            balance: 100,
+        };
+        let mut tx = debit();
+        let entry = booked(&a, &tx).unwrap().unwrap();
+        assert_eq!(entry.amount, -1201);
+        assert_eq!(entry.id, "entry1");
+        assert_eq!(entry.date.to_string(), "2026-03-01");
+        assert_eq!(entry.description, "Shop purchase");
+        tx["credit_debit_indicator"] = json!("CRDT");
+        assert_eq!(booked(&a, &tx).unwrap().unwrap().amount, 1201);
+        tx["transaction_amount"]["currency"] = json!("BRL");
+        assert!(booked(&a, &tx).is_err());
+        tx["transaction_amount"]["currency"] = json!("EUR");
+        tx["entry_reference"] = Value::Null;
+        assert!(booked(&a, &tx).is_err());
+        tx["status"] = json!("PDNG");
+        assert_eq!(booked(&a, &tx).unwrap(), None);
     }
 }
