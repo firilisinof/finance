@@ -1,4 +1,9 @@
-{ lib, rustPlatform }:
+{
+  lib,
+  rustPlatform,
+  pkg-config,
+  sqlite,
+}:
 rustPlatform.buildRustPackage {
   pname = "finance";
   version = (lib.importTOML ./Cargo.toml).package.version;
@@ -12,6 +17,8 @@ rustPlatform.buildRustPackage {
       ./tests
     ];
   };
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ sqlite ];
   cargoLock.lockFile = ./Cargo.lock;
   meta = {
     description = "Personal bank imports and cash flow forecasts";
