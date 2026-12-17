@@ -1,0 +1,48 @@
+//! Bank imports and monthly budget reconciliation.
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Bank,
+    Card,
+}
+
+/// Stable, namespaced account ID. All amounts are signed minor units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub currency: String,
+    pub kind: Kind,
+    pub balance: i64,
+}
+
+/// Positive for inflows, negative for spending. IDs are unique per account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub account: String,
+    pub date: NaiveDate,
+    pub description: String,
+    pub amount: i64,
+    pub pending: bool,
+    /// Expected card invoice month in YYYY-MM, if available.
+    pub bill_month: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bill {
+    pub account: String,
+    pub due: NaiveDate,
+    pub amount: i64,
+    pub closed: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub accounts: Vec<Account>,
+    pub entries: Vec<Entry>,
+    pub bills: Vec<Bill>,
+}
