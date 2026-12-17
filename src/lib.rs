@@ -48,3 +48,5 @@ pub struct Snapshot {
 }
 
 pub mod pluggy;
+
+pub mod notify;
