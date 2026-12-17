@@ -1,5 +1,25 @@
 //! Enable Banking personal account access.
-use anyhow::{Result, ensure};
+//! <https://enablebanking.com/docs/api/reference/>
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, NaiveDate, Utc};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use reqwest::blocking::{Client, RequestBuilder};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{Account, Entry, Kind, Snapshot};
+
+#[derive(Deserialize)]
+pub struct Config {
+    pub app_id: String,
+    pub key_file: PathBuf,
+    #[serde(default)]
+    pub sessions: Vec<String>,
+}
+
+const HOST: &str = "https://api.enablebanking.com";
 
 fn minor(value: &str) -> Result<i64> {
     let unsigned = value.strip_prefix('-').unwrap_or(value);
@@ -15,12 +35,6 @@ fn minor(value: &str) -> Result<i64> {
         .parse()
         .map_err(|_| anyhow::anyhow!("Enable Banking amount out of range"))
 }
-
-use crate::{Account, Entry, Kind};
-use chrono::NaiveDate;
-use serde_json::{Value, json};
-
-use anyhow::{Context, bail};
 
 fn field<'a>(item: &'a Value, key: &str) -> Result<&'a str> {
     item[key]
@@ -112,11 +126,6 @@ fn booked(account: &Account, tx: &Value) -> Result<Option<Entry>> {
     }))
 }
 
-use crate::Snapshot;
-use chrono::{DateTime, Utc};
-
-use std::collections::HashSet;
-
 fn identifier(id: &str) -> Result<&str> {
     ensure!(
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
@@ -157,65 +166,61 @@ fn collect(
             let uid = identifier(field(item, "uid")?)?;
             ensure!(uids.remove(uid), "inconsistent Enable Banking account IDs");
             let hash = field(item, "identification_hash")?;
-            let a = account(bank, hash, &get(&format!("/accounts/{uid}/balances"), &[])?)?;
+            let bank_account =
+                account(bank, hash, &get(&format!("/accounts/{uid}/balances"), &[])?)?;
             ensure!(
-                account_ids.insert(a.id.clone()),
+                account_ids.insert(bank_account.id.clone()),
                 "duplicate Enable Banking account"
             );
-            let path = format!("/accounts/{uid}/transactions");
-            let from = since.to_string();
-            let mut cursor: Option<String> = None;
-            let mut seen = HashSet::new();
-            let mut ids = HashSet::new();
-            loop {
-                let mut query = vec![("date_from", from.as_str()), ("transaction_status", "BOOK")];
-                if let Some(key) = cursor.as_deref() {
-                    query.push(("continuation_key", key));
-                }
-                let page = get(&path, &query)?;
-                for tx in list(&page, "transactions")? {
-                    if let Some(entry) = booked(&a, tx)? {
-                        ensure!(
-                            ids.insert(entry.id.clone()),
-                            "duplicate Enable Banking entry reference"
-                        );
-                        if entry.date >= since {
-                            snapshot.entries.push(entry);
-                        }
-                    }
-                }
-                if page["continuation_key"].is_null() {
-                    break;
-                }
-                let key = field(&page, "continuation_key")?;
-                ensure!(
-                    seen.len() < 1000 && seen.insert(key.to_owned()),
-                    "Enable Banking pagination did not converge"
-                );
-                cursor = Some(key.to_owned());
-            }
-            snapshot.accounts.push(a);
+            transactions(&bank_account, uid, since, &mut get, &mut snapshot.entries)?;
+            snapshot.accounts.push(bank_account);
         }
     }
     Ok(snapshot)
 }
 
-use jsonwebtoken::Header;
-use serde::Deserialize;
-use std::path::PathBuf;
-#[derive(Deserialize)]
-pub struct Config {
-    pub app_id: String,
-    pub key_file: PathBuf,
-    #[serde(default)]
-    pub sessions: Vec<String>,
+fn transactions(
+    account: &Account,
+    uid: &str,
+    since: NaiveDate,
+    get: &mut impl FnMut(&str, &[(&str, &str)]) -> Result<Value>,
+    entries: &mut Vec<Entry>,
+) -> Result<()> {
+    let path = format!("/accounts/{uid}/transactions");
+    let from = since.to_string();
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut ids = HashSet::new();
+    loop {
+        let mut query = vec![("date_from", from.as_str()), ("transaction_status", "BOOK")];
+        if let Some(key) = cursor.as_deref() {
+            query.push(("continuation_key", key));
+        }
+        let page = get(&path, &query)?;
+        for tx in list(&page, "transactions")? {
+            if let Some(entry) = booked(account, tx)? {
+                ensure!(
+                    ids.insert(entry.id.clone()),
+                    "duplicate Enable Banking entry reference"
+                );
+                if entry.date >= since {
+                    entries.push(entry);
+                }
+            }
+        }
+        if page["continuation_key"].is_null() {
+            break;
+        }
+        let key = field(&page, "continuation_key")?;
+        ensure!(
+            seen.len() < 1000 && seen.insert(key.to_owned()),
+            "Enable Banking pagination did not converge"
+        );
+        cursor = Some(key.to_owned());
+    }
+
+    Ok(())
 }
-
-use jsonwebtoken::{Algorithm, EncodingKey, encode};
-use reqwest::blocking::{Client, RequestBuilder};
-use std::time::Duration;
-
-const HOST: &str = "https://api.enablebanking.com";
 
 fn signature_parts(id: &str, now: i64) -> (Header, Value) {
     let mut header = Header::new(Algorithm::RS256);
@@ -251,11 +256,12 @@ impl Api {
             key,
         })
     }
+
     fn send(&self, request: RequestBuilder) -> Result<Value> {
         let (header, claims) = signature_parts(&self.app_id, Utc::now().timestamp());
         let token = encode(&header, &claims, &self.key)
             .map_err(|_| anyhow::anyhow!("could not sign Enable Banking request"))?;
-        // Never propagate URLs with session IDs, API error bodies or request payloads.
+        // strip request URLs, private response bodies and session IDs from diagnostics
         let response = request
             .bearer_auth(token)
             .send()
