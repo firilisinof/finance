@@ -54,6 +54,26 @@ pub fn daily(conf: &Settings, store: &mut Store, today: NaiveDate, apply: bool) 
     let mut changes = vec![];
     let mut reviews = std::collections::BTreeSet::new();
     let mut planned = vec![];
+    if let Some(cash) = &conf.budget.sheet_cash {
+        // include only confirmed history before the first reconciliation month
+        let mut past = cash.from.with_day(1).context("invalid cash start")?;
+        ensure!(
+            (0..=3660).contains(&(today - cash.from).num_days()),
+            "cash opening must be within the last ten years"
+        );
+        while past < month {
+            let previous = sheets::read(sheet, past)?;
+            planned.extend(
+                previous
+                    .rows
+                    .into_iter()
+                    .filter(|row| !row.estimated && cash.tagged(&row.currency, &row.description)),
+            );
+            past = past
+                .checked_add_months(Months::new(1))
+                .context("invalid cash month")?;
+        }
+    }
     let mut added = 0;
     let mut updated = 0;
     while month <= end {

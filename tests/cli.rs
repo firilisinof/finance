@@ -255,3 +255,96 @@ fn sync_declines_to_overlap_a_ledger_job() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("already running"));
 }
+
+#[test]
+fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
+    use chrono::{Datelike, Local, Months, NaiveDate};
+    let s = Sandbox::new();
+    fake_sheet(&s);
+    let dir = s.0.path();
+    let today = Local::now().date_naive();
+    let current = today.with_day(1).unwrap();
+    let opening = current.checked_sub_months(Months::new(2)).unwrap();
+    let last = current.checked_sub_months(Months::new(1)).unwrap();
+    let months = [
+        "Janeiro",
+        "Fevereiro",
+        "Março",
+        "Abril",
+        "Maio",
+        "Junho",
+        "Julho",
+        "Agosto",
+        "Setembro",
+        "Outubro",
+        "Novembro",
+        "Dezembro",
+    ];
+    let mut tabs = vec![];
+    let mut script = String::from(
+        "#!/bin/sh\nset -eu\ncd \"${0%/*}\"\ncase \"$2\" in\nmetadata) cat metadata;;\nget) case \"$4\" in\n",
+    );
+    let empty: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
+    for (i, d) in [opening, last, current].into_iter().enumerate() {
+        let name = format!("{} {}", months[d.month0() as usize], d.year());
+        tabs.push(json!({"properties":{"title":name,"sheetId":i+1}}));
+        let serial = (d - NaiveDate::from_ymd_opt(1899, 12, 30).unwrap()).num_days();
+        let mut table = empty.clone();
+        let rows = table["values"].as_array_mut().unwrap();
+        if i == 0 {
+            rows.push(json!([
+                serial,
+                "Cash",
+                "Receita",
+                "Confirmado",
+                50,
+                "EUR",
+                "=A1",
+                "=A1"
+            ]));
+            rows.push(json!([
+                serial,
+                "Retired plan",
+                "Despesa",
+                "Estimado",
+                60,
+                "EUR",
+                "=A1",
+                "=A1"
+            ]));
+        } else if i == 1 {
+            rows.push(json!([
+                serial,
+                "Market (CASH)",
+                "Despesa",
+                "Confirmado",
+                17,
+                "EUR",
+                "=A1",
+                "=A1"
+            ]));
+        }
+        fs::write(dir.join(i.to_string()), table.to_string()).unwrap();
+        script.push_str(&format!("*\"{name}\"*) cat {i};;\n"));
+    }
+    script.push_str("*) exit 2;; esac;;\n*) exit 3;; esac\n");
+    fs::write(dir.join("fake-gog"), script).unwrap();
+    fs::write(dir.join("metadata"), json!({"sheets":tabs}).to_string()).unwrap();
+    fs::write(dir.join("example.json"),json!({"accounts":[{"id":"demo","kind":"bank","name":"Example","balance":10000,"currency":"EUR"}],"entries":[],"bills":[]}).to_string()).unwrap();
+    let config = dir.join("finance.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        format!("{text}\n[budget.sheet_cash]\nfrom='{opening}'\nlabel='Cash'\ncurrency='EUR'\n"),
+    )
+    .unwrap();
+    s.json(&["sync"]);
+    let daily = s.json(&["daily"]);
+    assert_eq!(daily["forecasts"][0]["balances"][0]["current"], 13300);
+    assert_eq!(daily["applied"], false);
+    assert_eq!(
+        s.json(&["forecast", "--until", &today.to_string()])[0]["remaining"],
+        13300
+    );
+    assert!(!dir.join("batch").exists());
+}

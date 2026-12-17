@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[serde(default, deny_unknown_fields)]
 pub struct Budget {
     pub cash: BTreeMap<String, i64>,
+    pub sheet_cash: Option<SheetCash>,
     pub reserve: BTreeMap<String, i64>,
     pub daily: BTreeMap<String, i64>,
     pub exclude_accounts: Vec<String>,
@@ -15,6 +16,57 @@ pub struct Budget {
     pub card_labels: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SheetCash {
+    pub from: NaiveDate,
+    currency: String,
+    label: String,
+}
+
+impl SheetCash {
+    pub fn tagged(&self, currency: &str, description: &str) -> bool {
+        let label = self.label.trim().to_lowercase();
+        let name = description.trim().to_lowercase();
+        currency == self.currency && (name == label || name.ends_with(&format!("({label})")))
+    }
+
+    fn amount(&self, rows: &[Row], today: NaiveDate) -> Result<i64> {
+        ensure!(
+            !self.label.trim().is_empty()
+                && matches!(self.currency.as_str(), "EUR" | "BRL")
+                && self.from <= today,
+            "invalid sheet cash settings"
+        );
+        let mut openings = 0;
+        let mut total = 0;
+        for r in rows.iter().filter(|r| {
+            !r.estimated
+                && (self.from..=today).contains(&r.date)
+                && self.tagged(&r.currency, &r.description)
+        }) {
+            if r.date == self.from
+                && r.amount > 0
+                && r.description.trim().to_lowercase() == self.label.trim().to_lowercase()
+            {
+                openings += 1;
+            }
+            total = sum(total, r.amount)?;
+        }
+        ensure!(openings == 1, "expected one confirmed opening cash entry");
+        ensure!(total >= 0, "negative cash on hand, review tagged movements");
+        Ok(total)
+    }
+}
+
+impl Budget {
+    fn tagged_cash(&self, currency: &str, name: &str) -> bool {
+        self.sheet_cash
+            .as_ref()
+            .is_some_and(|c| c.tagged(currency, name))
+    }
+}
+
 #[derive(Debug, Serialize, Default)]
 pub struct Plan {
     pub rows: Vec<Row>,
@@ -63,7 +115,15 @@ pub fn forecast(
             *value = sum(*value, a.balance)?;
         }
     }
-    for (currency, &cash) in &b.cash {
+    let mut cash_by_currency = b.cash.clone();
+    if let Some(source) = &b.sheet_cash {
+        ensure!(
+            !b.cash.contains_key(&source.currency),
+            "choose either sheet or configured cash per currency"
+        );
+        cash_by_currency.insert(source.currency.clone(), source.amount(rows, today)?);
+    }
+    for (currency, &cash) in &cash_by_currency {
         ensure!(cash >= 0, "cash must be nonnegative");
         let value = balances.entry(currency.clone()).or_insert(0);
         *value = sum(*value, cash)?;
@@ -144,7 +204,7 @@ pub fn plan(
         let currency = &a.currency;
         let name = label(b, e);
         let issue = || format!("{} {} {} needs review", e.date, currency, e.amount);
-        if e.amount == 0 || name.is_empty() {
+        if e.amount == 0 || name.is_empty() || b.tagged_cash(currency, name) {
             p.review.push(issue());
             continue;
         }
@@ -180,7 +240,11 @@ pub fn plan(
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                !r.estimated && r.currency == *currency && r.date == e.date && r.amount == e.amount
+                !r.estimated
+                    && r.currency == *currency
+                    && r.date == e.date
+                    && r.amount == e.amount
+                    && !b.tagged_cash(currency, &r.description)
             })
             .collect();
         if !exact.is_empty() {
@@ -343,6 +407,70 @@ mod tests {
             bills: vec![],
         }
     }
+    fn sheet_budget() -> Budget {
+        toml::from_str(r#"sheet_cash = { from = "2026-01-02", currency = "EUR", label = "Cash" }"#)
+            .unwrap()
+    }
+
+    fn confirmed(d: u32, name: &str, amount: i64) -> Row {
+        Row {
+            estimated: false,
+            ..row(d, name, amount)
+        }
+    }
+
+    #[test]
+    fn sheet_cash_counts_confirmed_movements_once_and_keeps_plans_separate() -> Result<()> {
+        let rows = [
+            confirmed(1, "Cash", 1200),
+            confirmed(2, "Cash", 5000),
+            confirmed(3, "Lunch (cash)", -1300),
+            confirmed(3, "Cashback", -2500),
+            confirmed(3, "Gym", -1000),
+            confirmed(6, "Late (cash)", -100),
+            Row {
+                currency: "BRL".into(),
+                ..confirmed(3, "Cash", 300)
+            },
+            row(5, "Museum (cash)", -800),
+        ];
+        let f = forecast(&sample(), &rows, &sheet_budget(), day(4), day(6))?;
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].current, f[0].closing), (13700, 12900));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_duplicate_missing_negative_or_conflicting_cash() {
+        let b = sheet_budget();
+        let opening = confirmed(2, "Cash", 500);
+        let invalid = |rows: &[Row]| forecast(&sample(), rows, &b, day(4), day(5)).is_err();
+        assert!(invalid(&[]));
+        assert!(invalid(&[opening.clone(), opening.clone()]));
+        assert!(invalid(&[
+            opening.clone(),
+            confirmed(3, "Lunch (cash)", -600)
+        ]));
+        let mut both = sheet_budget();
+        both.cash.insert("EUR".into(), 500);
+        assert!(forecast(&sample(), &[opening], &both, day(4), day(5)).is_err());
+    }
+
+    #[test]
+    fn bank_debits_cannot_claim_a_manual_cash_row_or_create_cash() -> Result<()> {
+        let b = sheet_budget();
+        let mut s = sample();
+        let old = [confirmed(4, "Shopping (cash)", -1500)];
+        let p = plan(&s, &old, &b, day(1), day(31), &History::new())?;
+        assert!(p.matched.is_empty());
+        assert_eq!(p.review.len(), 1);
+        s.entries[0].description = "Fake (Cash)".into();
+        let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        assert!(p.rows.is_empty());
+        assert_eq!(p.review.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn lowest_balance_precedes_income_and_cash_counts_once() -> Result<()> {
         let mut b = Budget::default();

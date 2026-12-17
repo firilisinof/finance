@@ -66,7 +66,17 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 "pluggy:bank:example-id" = "Fatura Example"
 ```
 
-Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Keep cash current manually. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
+Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
+
+### Cash recorded on the sheet
+
+To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
+
+```toml
+sheet_cash = { from = "2026-03-01", currency = "EUR", label = "Cash" }
+```
+
+Record one confirmed positive opening entry named `Cash` on that date. Tag subsequent cash movements with the same label or a suffix such as `Market (cash)`. The label is case insensitive. Daily and forecast add confirmed movements from the opening date through today to the bank balance once. Earlier months are read for cash only outside the reconciliation window. Estimates stay in the projection. A missing or duplicate opening, a negative balance or a second configured cash amount for the same currency blocks the forecast.
 
 ## Daily operation
 
