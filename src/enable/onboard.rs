@@ -48,6 +48,33 @@ impl Pending {
     }
 }
 
+use std::path::Path;
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+fn complete(
+    redirect: &str,
+    path: &Path,
+    request: impl FnOnce(&str) -> Result<String>,
+    exchange: impl FnOnce(&str) -> Result<String>,
+) -> Result<()> {
+    ensure!(!path.try_exists()?, "session output already exists");
+    let pending = Pending::new(redirect)?;
+    let input = request(&pending.state)?;
+    let code = pending.validate(&input)?;
+    let mut out = File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .context("cannot create private session file")?;
+    let session = exchange(&code)?;
+    writeln!(out, "{session}")?;
+    out.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +108,64 @@ mod tests {
             let error = pending.validate(&input).unwrap_err();
             assert!(!format!("{error:#}").contains("secret"));
         }
+    }
+
+    #[test]
+    fn exclusive_owner_only_file_and_no_exchange_on_bad_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("session");
+        complete(
+            CALLBACK,
+            &file,
+            |state| Ok(format!("{CALLBACK}?state={state}&code=abc")),
+            |code| {
+                assert_eq!(code, "abc");
+                Ok("id-123".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "id-123");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            complete(
+                CALLBACK,
+                &file,
+                |_| panic!("file exists"),
+                |_| panic!("file exists")
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "id-123");
+        let other = temp.path().join("other");
+        assert!(
+            complete(
+                CALLBACK,
+                &other,
+                |_| Ok(format!("{CALLBACK}?state=foreign&code=abc")),
+                |_| panic!("bad state")
+            )
+            .is_err()
+        );
+        assert!(!other.exists());
+    }
+    #[test]
+    fn concurrent_output_cannot_be_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("session");
+        let result = complete(
+            CALLBACK,
+            &file,
+            |state| {
+                std::fs::write(&file, b"new")?;
+                Ok(format!("{CALLBACK}?state={state}&code=abc"))
+            },
+            |_| panic!("destination no longer available"),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "new");
     }
 }
