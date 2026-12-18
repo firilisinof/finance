@@ -55,13 +55,13 @@ Tests use closures for Enable Banking and Telegram, the `Api` trait for Pluggy a
 
 ## Invariants
 
-- **Money.** Amounts are signed `i64` minor units. Inflows are positive and spending negative. Finance allows a tolerance of one ten-millionth of a cent for computed sheet formulas. It accepts a fractional BRL statement for automatic reconciliation only when recorded payments confirm the total to within half a cent. Otherwise it flags the statement for review.
+- **Money.** Amounts are signed `i64` minor units. Inflows are positive and spending negative. Finance allows a tolerance of one ten-millionth of a cent for computed row amounts. It parses calculated carry-ins as signed decimals and allows errors strictly below one hundred-thousandth of a cent. It accepts a fractional BRL statement for automatic reconciliation only when recorded payments confirm the total to within half a cent. Otherwise it flags the statement for review.
 - **Currencies.** Bank accounts and ledger rows use EUR or BRL. Each currency has its own forecast.
 - **Fail closed.** A provider error, an incomplete page sequence, a changed account set or a stale refresh stops the run. Once a refresh begins, a failure leaves cached history unavailable for reconciliation and forecasts until a successful sync. Rejecting a future start date leaves readiness unchanged.
 - **IDs.** Finance prefixes account IDs by provider (`enable:<hash>:<currency>`, `pluggy:<alias>:<id>`). Transaction IDs are unique per account. When Enable Banking supplies remittance details without a bank reference, the ID is a hash prefixed with `provisional:`, and each refresh rebuilds those entries within its date range.
 - **Review items.** With `require_agent = true`, only `execute` can write through the CLI. A conflict blocks `reconcile --apply` for the selected month. A conflict in any month of a daily run blocks all its sheet writes and forecasts. A provisional match alone does not block the run.
 - **Sheet edits.** Finance writes only changed rows in columns A to F and keeps formulas it can move safely. It checks the workbook and tab IDs and reads the tab immediately before and after each batch. Google Sheets has no compare-and-swap, so someone can still edit the sheet between the read and the write.
-- **One job at a time.** `sync`, `reconcile`, `estimate`, `daily`, `propose`, `execute` and `forecast` take an exclusive lock on `<database>.lock`.
+- **One job at a time.** `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`. Model inference and reading the decision document happen outside the lock. The executor checks freshness after acquiring it.
 - **Secrets stay out of diagnostics.** Omit URLs, tokens, session IDs, item IDs, response bodies and cell contents from errors. Keep bank IDs in local reports. If notification fails, the CLI prints the completed report and returns status 3.
 
 ## Dates
@@ -72,7 +72,7 @@ Tests use closures for Enable Banking and Telegram, the `Api` trait for Pluggy a
 
 `PRAGMA user_version` tracks completed migrations. Add new SQL files to `MIGRATIONS` in order. Each migration and version increase share a transaction. The first migration also handles unversioned databases.
 
-The `account`, `movement`, `bill` and `applied` tables store records as JSON in `body` alongside columns for keys and pruning. Schema version 2 adds `agent_link` for verified groups. Version 3 keeps reopened links for audit with a `reopened_on` date. Only active links participate in planning. The other two tables store refresh state directly.
+The `account`, `movement`, `bill` and `applied` tables store records as JSON in `body` alongside columns for keys and pruning. Schema version 2 adds `agent_link` for verified groups. Version 3 keeps reopened links for audit with a `reopened_on` date. Only active links participate in planning. Version 4 adds the [recovery record](agent.md#recover-an-interrupted-batch) and marks omitted bank bookings inside the requested date range. An omitted booking remains in the transaction history. The planner excludes it until the provider reports it again. Upgrade [all processes sharing the database](../README.md#upgrading-a-shared-database) together.
 
 | Table | Contents |
 |---|---|
@@ -82,4 +82,5 @@ The `account`, `movement`, `bill` and `applied` tables store records as JSON in 
 | `refresh` | Last refresh date and window per source |
 | `applied` | Bank entries matched during an apply run, used to detect later changes |
 | `agent_link` | Stable bank entries paired with a confirmed row or with each other for an internal transfer |
+| `pending_batch` | At most one unresolved reconciliation batch, its expected state fingerprints and the matches awaiting confirmation |
 | `sync_state` | Whether the last sync completed |

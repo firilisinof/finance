@@ -131,21 +131,21 @@ pub fn reconcile(
     let book = Workbook::open(conf.sheets()?)?;
     let before = book.read(start)?;
     let plan = budget::plan(
-        &store.read()?,
+        &budget::Evidence::new(&store.review_snapshot()?, today),
         &before.rows,
         &conf.budget,
         start,
         end,
         &store.history()?,
     )?;
-    let edits = sheets::validate(&before, &plan.rows)?;
+    let batch = sheets::Batch::new(&before, &plan)?;
+    let edits = batch.len();
     if apply {
         ensure!(
             plan.review.is_empty(),
             "review outstanding conflicts with reconcile --dry-run before applying"
         );
-        book.apply(&before, &plan.rows)?;
-        store.record(&plan)?;
+        commit(store, &book, &batch, None)?;
     }
     Ok(Reconciliation {
         month: start,
@@ -230,6 +230,85 @@ pub fn forecast(
         .last()
         .context("no forecast available")?;
     Ok(horizon.balances)
+}
+
+/// Only a batch that might change the external workbook needs a durable intent.
+pub(crate) fn commit(
+    store: &mut Store,
+    book: &Workbook<'_>,
+    batch: &sheets::Batch<'_>,
+    opening: Option<&sheets::Opening>,
+) -> Result<()> {
+    use crate::store::{Pending, Record};
+    if batch.len() == 0 && batch.plan.matched.is_empty() {
+        return Ok(());
+    }
+    book.verify_unchanged(batch.before)?;
+    book.verify_opening(opening)?;
+    let record = Record::from(batch.plan);
+    if batch.len() == 0 {
+        return store.complete(None, Some(&record));
+    }
+    let pending = Pending {
+        month: batch.before.month,
+        before: batch.before.fingerprint()?,
+        after: batch.expected()?,
+        opening: opening.cloned(),
+        record,
+    };
+    store.stage(&pending)?;
+    if let Err(error) = book.verify_opening(opening) {
+        // no request was sent, so a new review can start immediately
+        store.complete(Some(&pending), None)?;
+        return Err(error);
+    }
+    batch
+        .submit(book)
+        .context("unconfirmed sheet write, inspect finance recover --json")?;
+    book.verify_opening(opening)
+        .and_then(|()| store.complete(Some(&pending), Some(&pending.record)))
+        .context("sheet written but history incomplete, inspect finance recover --json")
+}
+
+/// Inspect or finish an interrupted batch without ever resubmitting the sheet edit.
+pub fn recover(conf: &Settings, store: &mut Store, apply: bool) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let Some(pending) = store.pending()? else {
+        return Ok(json!({"state":"none","applied":false}));
+    };
+    let book = Workbook::open(conf.sheets()?)?;
+    let current = book.read(pending.month)?;
+    let actual = current.fingerprint()?;
+    let state = if actual == pending.after {
+        "written"
+    } else if actual == pending.before {
+        "unchanged"
+    } else {
+        "diverged"
+    };
+    let opening_changed = !book.opening_matches(pending.opening.as_ref())?;
+    if apply {
+        ensure!(
+            state != "diverged",
+            "unexpected sheet state, inspect the affected month before recovery"
+        );
+        book.verify_unchanged(&current)?;
+        if state == "written" {
+            ensure!(
+                !opening_changed,
+                "calculated carry-in changed, inspect the original review before recovery"
+            );
+            book.verify_opening(pending.opening.as_ref())?;
+        }
+        store.complete(
+            Some(&pending),
+            (state == "written").then_some(&pending.record),
+        )?;
+    }
+    Ok(
+        json!({"state":state,"month":pending.month,"opening_changed":opening_changed,
+        "applied":apply,"sheet_changes":0}),
+    )
 }
 
 #[cfg(test)]

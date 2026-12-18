@@ -1,3 +1,4 @@
+use super::super::fixture;
 use super::*;
 use crate::{Account, Kind};
 
@@ -78,7 +79,7 @@ fn ledger() -> Vec<Row> {
 fn decide(s: &Snapshot, old: &[Row], decisions: Vec<Decision>) -> Result<Plan> {
     let b = Budget::default();
     let history = History::new();
-    prepare(s, old, &b, day(1), day(30), &history)?.decide(
+    prepare(&fixture(s), old, &b, day(1), day(30), &history)?.decide(
         s,
         &b,
         &history,
@@ -100,17 +101,24 @@ fn groups_manual_deposits_skips_transfers_and_confirms_an_estimate() -> Result<(
     assert_eq!(p.rows, vec![old[2].clone(), confirmed, old[0].clone()]);
     let mut history = History::new();
     history.links = p.links;
-    let replay = super::super::plan(&s, &p.rows, &Budget::default(), day(1), day(30), &history)?;
+    let replay = super::super::plan(
+        &fixture(&s),
+        &p.rows,
+        &Budget::default(),
+        day(1),
+        day(30),
+        &history,
+    )?;
     assert_eq!(replay.rows, p.rows);
     assert_eq!((replay.added, replay.updated), (0, 0));
     let b = Budget::default();
-    let missing = prepare(&s, &p.rows[..2], &b, day(1), day(30), &history)?;
+    let missing = prepare(&fixture(&s), &p.rows[..2], &b, day(1), day(30), &history)?;
     assert_eq!(missing.plan.review[0].reason, Reason::SavedRowConflict);
     assert!(missing.conflicts[0].candidates.is_empty());
     assert!(missing.entries.is_empty());
     let mut changed = s;
     changed.entries[0].amount += 1;
-    let conflict = prepare(&changed, &p.rows, &b, day(1), day(30), &history)?;
+    let conflict = prepare(&fixture(&changed), &p.rows, &b, day(1), day(30), &history)?;
     assert_eq!(conflict.plan.review[0].reason, Reason::SavedSourceConflict);
     assert!(conflict.entries.is_empty());
     Ok(())
@@ -206,7 +214,7 @@ fn a_label_cannot_settle_an_open_bill() -> Result<()> {
             }
             _ => s.entries[0].description = "Card payment".into(),
         }
-        let work = prepare(&s, &[], &b, day(1), day(30), &history)?;
+        let work = prepare(&fixture(&s), &[], &b, day(1), day(30), &history)?;
         assert!(
             work.decide(
                 &s,
@@ -224,7 +232,7 @@ fn a_label_cannot_settle_an_open_bill() -> Result<()> {
     }
     let mut manual = row(1, -500, false);
     manual.description = "Card payment".into();
-    let p = super::super::plan(&s, &[manual], &b, day(1), day(30), &history)?;
+    let p = super::super::plan(&fixture(&s), &[manual], &b, day(1), day(30), &history)?;
     assert!(!p.review.is_empty());
     Ok(())
 }
@@ -237,7 +245,14 @@ fn renamed_rows_keep_their_saved_matches() -> Result<()> {
     history.links = p.links;
     p.rows[2].description = "Combined income".into();
     s.entries[0].description = "New bank description".into();
-    let work = prepare(&s, &p.rows, &Budget::default(), day(1), day(30), &history)?;
+    let work = prepare(
+        &fixture(&s),
+        &p.rows,
+        &Budget::default(),
+        day(1),
+        day(30),
+        &history,
+    )?;
     assert!(work.entries.is_empty() && work.plan.review.is_empty());
     assert_eq!(work.plan.rows, p.rows);
     assert_eq!(work.used.len(), 3);
@@ -250,7 +265,7 @@ fn only_a_verified_full_payment_can_remove_a_statement_from_the_forecast() -> Re
     s.accounts[0].balance = 50000;
     let history = History::new();
     let preview = |s: &Snapshot, rows: &[Row], choice| {
-        prepare(s, rows, &b, day(1), day(30), &history)?.decide(
+        prepare(&fixture(s), rows, &b, day(1), day(30), &history)?.decide(
             s,
             &b,
             &history,
@@ -296,7 +311,7 @@ fn only_a_verified_full_payment_can_remove_a_statement_from_the_forecast() -> Re
     s.bills[0].closed = true;
     assert!(preview(&s, &manual, pay(None)).is_err());
     assert!(preview(&s, &[], pay(Some(0))).is_err());
-    let unverified = super::super::plan(&s, &manual, &b, day(1), day(30), &history)?;
+    let unverified = super::super::plan(&fixture(&s), &manual, &b, day(1), day(30), &history)?;
     assert!(
         unverified
             .review
@@ -319,13 +334,20 @@ fn only_a_verified_full_payment_can_remove_a_statement_from_the_forecast() -> Re
         );
         let mut saved = History::new();
         saved.links = payment.links;
-        let replay = super::super::plan(&s, &payment.rows, &b, day(1), day(30), &saved)?;
+        let replay = super::super::plan(&fixture(&s), &payment.rows, &b, day(1), day(30), &saved)?;
         assert!(replay.review.is_empty());
         assert_eq!((replay.added, replay.updated), (0, 0));
         assert_eq!(replay.rows, payment.rows);
         let mut changed = s.clone();
         changed.bills[0].due = day(6);
-        let stale = prepare(&changed, &payment.rows, &b, day(1), day(30), &saved)?;
+        let stale = prepare(
+            &fixture(&changed),
+            &payment.rows,
+            &b,
+            day(1),
+            day(30),
+            &saved,
+        )?;
         assert_eq!(stale.plan.review[0].reason, Reason::SavedPaymentConflict);
     }
     for variant in 0..6 {
@@ -367,7 +389,7 @@ fn changed_or_ambiguous_evidence_is_never_reposted() -> Result<()> {
                 changed.entries.remove(0);
             }
         }
-        let work = prepare(&changed, &rows, &b, day(1), day(30), &saved)?;
+        let work = prepare(&fixture(&changed), &rows, &b, day(1), day(30), &saved)?;
         assert!(work.entries.is_empty());
         assert!(!work.conflicts.is_empty());
         let plan = work.decide(&changed, &b, &saved, day(1), day(30), vec![])?;
@@ -396,7 +418,7 @@ fn payment_uses_the_statement_index_independently_of_the_row_position() -> Resul
         bill: 0,
         row: Some(1),
     };
-    let paid = prepare(&s, &rows, &b, day(1), day(30), &history)?.decide(
+    let paid = prepare(&fixture(&s), &rows, &b, day(1), day(30), &history)?.decide(
         &s,
         &b,
         &history,
@@ -420,7 +442,14 @@ fn same_label_with_different_amount_does_not_hide_a_unique_rename() -> Result<()
         ..p.rows[2].clone()
     });
     p.rows[2].description = "Cafe".into();
-    let replay = prepare(&s, &p.rows, &Budget::default(), day(1), day(30), &history)?;
+    let replay = prepare(
+        &fixture(&s),
+        &p.rows,
+        &Budget::default(),
+        day(1),
+        day(30),
+        &history,
+    )?;
     assert!(replay.conflicts.is_empty());
     assert!(replay.used.contains(&2));
     Ok(())
@@ -433,7 +462,7 @@ fn nearby_debit_in_another_month_blocks_a_possible_double_charge() -> Result<()>
     s.bills[0].due = day(30);
     s.entries[0].amount = -12000;
     s.entries[0].date = day(30).succ_opt().unwrap();
-    let p = super::super::plan(&s, &[], &b, day(1), day(30), &History::new())?;
+    let p = super::super::plan(&fixture(&s), &[], &b, day(1), day(30), &History::new())?;
     assert_eq!(p.review[0].reason, Reason::CrossMonthPayment);
     let config = r#"
         [card_labels]
@@ -449,7 +478,14 @@ fn nearby_debit_in_another_month_blocks_a_possible_double_charge() -> Result<()>
     let unrelated: Budget = toml::from_str(&format!(
         "{config}action.adjacent_debit.resolution='unrelated'"
     ))?;
-    let p = super::super::plan(&s, &[], &unrelated, day(1), day(30), &History::new())?;
+    let p = super::super::plan(
+        &fixture(&s),
+        &[],
+        &unrelated,
+        day(1),
+        day(30),
+        &History::new(),
+    )?;
     assert!(p.review.is_empty());
     assert_eq!(p.rows[0].amount, -12000);
     assert!(p.rows[0].estimated);
@@ -457,13 +493,23 @@ fn nearby_debit_in_another_month_blocks_a_possible_double_charge() -> Result<()>
         "{config}action.adjacent_debit.resolution.payment='April card debit'"
     ))?;
     let due = |s: &Snapshot, rows: &[Row]| {
-        super::super::plan(s, rows, &paid, day(1), day(30), &History::new())
+        super::super::plan(&fixture(s), rows, &paid, day(1), day(30), &History::new())
     };
+    let early = super::super::plan(
+        &Evidence::new(&s, day(30)),
+        &[],
+        &paid,
+        day(1),
+        day(30),
+        &History::new(),
+    )?;
+    assert!(!early.review.is_empty() && early.paid.is_empty());
     let resolved = due(&s, &[])?;
     assert!(resolved.review.is_empty() && resolved.rows.is_empty());
     assert!(!due(&s, &p.rows)?.review.is_empty());
     let may = s.entries[0].date;
-    let booked = |rows: &[Row]| super::super::plan(&s, rows, &paid, may, may, &History::new());
+    let booked =
+        |rows: &[Row]| super::super::plan(&fixture(&s), rows, &paid, may, may, &History::new());
     assert!(!booked(&[])?.review.is_empty());
     let manual = Row {
         description: "April card debit".into(),
@@ -495,4 +541,121 @@ fn an_existing_confirmed_payment_cannot_be_linked_ahead_of_today() {
         assert!(choice.check_date(&rows, day(5)).is_err());
         assert!(choice.check_date(&rows, day(10)).is_ok());
     }
+}
+
+#[test]
+fn a_saved_booking_moved_into_the_window_is_still_claimed() -> Result<()> {
+    let mut s = example();
+    s.entries.truncate(1);
+    let mut history = History::new();
+    history.links = decide(
+        &s,
+        &[],
+        vec![Decision::Post {
+            entry: 0,
+            description: None,
+        }],
+    )?
+    .links;
+    let start = day(30).succ_opt().unwrap();
+    s.entries[0].date = start;
+    let work = prepare(
+        &fixture(&s),
+        &[],
+        &Budget::default(),
+        start,
+        start,
+        &history,
+    )?;
+    assert!(work.entries.is_empty());
+    assert_eq!(work.conflicts[0].reason, Reason::SavedSourceConflict);
+    Ok(())
+}
+
+#[test]
+fn transfer_counterparts_must_still_be_available() -> Result<()> {
+    let mut s = example();
+    s.entries = s.entries[2..4].to_vec();
+    let b = Budget {
+        transfers: s.entries.iter().map(|e| e.description.clone()).collect(),
+        ..Budget::default()
+    };
+    let mut history = History::new();
+    history.links = decide(
+        &s,
+        &[],
+        vec![Decision::Transfer {
+            debit: 0,
+            credit: 1,
+        }],
+    )?
+    .links;
+    s.entries.push(Entry {
+        id: "unclaimed".into(),
+        ..s.entries[0].clone()
+    });
+    let p = super::super::plan(&fixture(&s), &[], &b, day(1), day(30), &history)?;
+    assert_eq!(p.review.len(), 1);
+    assert_eq!(p.review[0].reason, Reason::UnpairedTransfer);
+    s.entries.push(Entry {
+        id: "available".into(),
+        ..s.entries[1].clone()
+    });
+    let p = super::super::plan(&fixture(&s), &[], &b, day(1), day(30), &history)?;
+    assert!(p.review.is_empty() && p.rows.is_empty());
+    Ok(())
+}
+
+#[test]
+fn one_statement_cannot_be_both_financed_and_fully_paid() -> Result<()> {
+    let (mut s, _) = card_example();
+    s.bills[0].closed = true;
+    s.bills[0].due = day(1);
+    s.entries[0].amount = -12000;
+    s.entries[0].date = day(1).pred_opt().unwrap();
+    s.entries.push(Entry {
+        id: "partial".into(),
+        date: day(1),
+        amount: -500,
+        ..s.entries[0].clone()
+    });
+    let adjacent = r#"
+        [[reviewed]]
+        date="2028-03-31"
+        currency="EUR"
+        amount=12000
+        action.adjacent_debit.debit={account="checking",id="test-0"}
+        action.adjacent_debit.card="card"
+        action.adjacent_debit.due="2028-04-01"
+        action.adjacent_debit.resolution.payment="Full"
+    "#;
+    let financed = r#"
+        [[reviewed]]
+        date="2028-04-01"
+        currency="EUR"
+        amount=500
+        action.financed_bill.debit={account="checking",id="partial"}
+        action.financed_bill.card="card"
+        action.financed_bill.due="2028-04-01"
+        action.financed_bill.statement=12000
+        action.financed_bill.payment_label="Partial"
+    "#;
+    for (a, b) in [(adjacent, financed), (financed, adjacent)] {
+        let config: Budget = toml::from_str(&format!("[card_labels]\ncard='Card'\n{a}{b}"))?;
+        let rows = [Row {
+            description: "Partial".into(),
+            ..row(1, -500, false)
+        }];
+        let work = prepare(
+            &fixture(&s),
+            &rows,
+            &config,
+            day(1),
+            day(30),
+            &History::new(),
+        )?;
+        assert!(!work.plan.review.is_empty());
+        assert!(work.plan.paid.is_disjoint(&work.financed));
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use super::{Budget, Kind, Plan, Reason, Review, Row, Snapshot};
+use super::{Budget, Evidence, Kind, Plan, Reason, Review, Row};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -96,13 +96,14 @@ impl Reference {
 }
 
 pub(super) fn resolve<'a>(
-    s: &Snapshot,
+    evidence: &Evidence<'_>,
     b: &'a Budget,
     from: NaiveDate,
     until: NaiveDate,
     p: &mut Plan,
     used: &mut HashSet<usize>,
 ) -> (HashSet<Key<'a>>, HashSet<usize>) {
+    let s = evidence.snapshot;
     let mut financed = HashSet::new();
     let mut claimed = HashSet::new();
     for (index, rule) in b.reviewed.iter().enumerate().filter(|(_, r)| {
@@ -120,6 +121,7 @@ pub(super) fn resolve<'a>(
                 && found.next().is_none()
                 && !e.pending
                 && !e.is_provisional()
+                && e.date <= evidence.today
                 && e.date == rule.date
                 && e.amount == signed
                 && rule.amount > 0
@@ -172,6 +174,7 @@ pub(super) fn resolve<'a>(
                             .rows
                             .iter()
                             .any(|r| r.currency == rule.currency && r.description == *label)
+                            && !financed.contains(&id)
                             && p.paid.insert(id)
                         {
                             continue;
@@ -247,6 +250,7 @@ pub(super) fn resolve<'a>(
                     && !row.estimated
                     && row.amount == e.amount
                     && used.insert(*row_index)
+                    && !p.paid.contains(bill_index)
                     && financed.insert(*bill_index)
                 {
                     p.matched.push(e.clone());

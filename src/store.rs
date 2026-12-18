@@ -5,8 +5,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use serde::de::DeserializeOwned;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
+    include_str!("../migrations/004.sql"),
 ];
 
 pub struct Store(Connection);
@@ -29,6 +30,35 @@ pub struct Store(Connection);
 pub struct History {
     pub(crate) applied: BTreeMap<(String, String), Entry>,
     pub(crate) links: Vec<Link>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
+    matched: Vec<Entry>,
+    links: Vec<Link>,
+}
+
+impl From<&Plan> for Record {
+    fn from(plan: &Plan) -> Self {
+        Self {
+            matched: plan.matched.clone(),
+            links: plan
+                .links
+                .iter()
+                .filter(|link| link.stable())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub month: NaiveDate,
+    pub before: String,
+    pub after: String,
+    pub opening: Option<crate::sheets::Opening>,
+    pub record: Record,
 }
 
 impl History {
@@ -164,6 +194,13 @@ impl Store {
                     "DELETE FROM movement WHERE account=?1 AND posted>=?2 AND substr(id,1,length(?3))=?3",
                     params![a.id, since.to_string(), Entry::PROVISIONAL],
                 )?;
+                // a reported movement replaces this marker in the same transaction
+                if a.kind == crate::Kind::Bank {
+                    tx.execute(
+                        "UPDATE movement SET omitted=1 WHERE account=?1 AND posted BETWEEN ?2 AND ?3",
+                        params![a.id, since.to_string(), date.to_string()],
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM bill WHERE account=?1 AND due>=?2",
                     params![a.id, since.to_string()],
@@ -187,7 +224,7 @@ impl Store {
                     "duplicate transaction or unknown account"
                 );
                 tx.execute(
-                    "INSERT OR REPLACE INTO movement VALUES (?1,?2,?3,?4,?5)",
+                    "INSERT OR REPLACE INTO movement(account,id,posted,pending,body) VALUES (?1,?2,?3,?4,?5)",
                     params![
                         e.account,
                         e.id,
@@ -222,29 +259,60 @@ impl Store {
         Ok(())
     }
     pub fn read(&self) -> Result<Snapshot> {
+        self.snapshot("SELECT body FROM movement ORDER BY posted DESC,account,id")
+    }
+
+    /// Omission is neither evidence of cancellation nor proof of a payment.
+    pub(crate) fn review_snapshot(&self) -> Result<Snapshot> {
+        self.snapshot("SELECT body FROM movement WHERE omitted=0 ORDER BY posted DESC,account,id")
+    }
+
+    fn snapshot(&self, entries: &str) -> Result<Snapshot> {
         let tx = self.0.unchecked_transaction()?;
         let result = Snapshot {
             accounts: many(&tx, "SELECT body FROM account ORDER BY id")?,
-            entries: many(
-                &tx,
-                "SELECT body FROM movement ORDER BY posted DESC,account,id",
-            )?,
+            entries: many(&tx, entries)?,
             bills: many(&tx, "SELECT body FROM bill ORDER BY due,account")?,
         };
         tx.commit()?;
         Ok(result)
     }
+    pub(crate) fn pending(&self) -> Result<Option<Pending>> {
+        let body: Option<String> = self
+            .0
+            .query_row(
+                "SELECT body FROM pending_batch WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        body.map(|text| serde_json::from_str(&text).context("invalid pending batch"))
+            .transpose()
+    }
+
+    pub fn require_settled(&self) -> Result<()> {
+        ensure!(
+            self.pending()?.is_none(),
+            "unfinished sheet batch, inspect finance recover --json"
+        );
+        Ok(())
+    }
+
     pub fn history(&self) -> Result<History> {
-        Ok(History {
-            applied: many::<Entry>(&self.0, "SELECT body FROM applied")?
+        let tx = self.0.unchecked_transaction()?;
+        self.require_settled()?;
+        let history = History {
+            applied: many::<Entry>(&tx, "SELECT body FROM applied")?
                 .into_iter()
                 .map(|e| ((e.account.clone(), e.id.clone()), e))
                 .collect(),
             links: many(
-                &self.0,
+                &tx,
                 "SELECT body FROM agent_link WHERE reopened_on IS NULL ORDER BY id",
             )?,
-        })
+        };
+        tx.commit()?;
+        Ok(history)
     }
 
     /// Archive one conflicting link in the same order used by history().
@@ -291,19 +359,44 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub(crate) fn record(&mut self, plan: &Plan) -> Result<()> {
+    pub(crate) fn stage(&self, pending: &Pending) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO pending_batch VALUES (1,?1)",
+            [serde_json::to_string(pending)?],
+        )?;
+        Ok(())
+    }
+
+    /// Retire the durable intent and record the original decision atomically.
+    /// No evidence is recorded when the sheet still matches the pre-write state.
+    pub(crate) fn complete(
+        &mut self,
+        pending: Option<&Pending>,
+        record: Option<&Record>,
+    ) -> Result<()> {
         let tx = self.0.transaction()?;
-        for e in &plan.matched {
-            tx.execute(
-                "INSERT OR IGNORE INTO applied VALUES (?1,?2,?3)",
-                params![e.account, e.id, serde_json::to_string(e)?],
-            )?;
+        if let Some(pending) = pending {
+            ensure!(
+                tx.execute(
+                    "DELETE FROM pending_batch WHERE singleton=1 AND body=?1",
+                    [serde_json::to_string(pending)?]
+                )? == 1,
+                "pending batch changed, inspect recovery"
+            );
         }
-        for link in &plan.links {
-            tx.execute(
-                "INSERT INTO agent_link(body) VALUES (?1)",
-                [serde_json::to_string(link)?],
-            )?;
+        if let Some(record) = record {
+            for e in &record.matched {
+                tx.execute(
+                    "INSERT OR IGNORE INTO applied VALUES (?1,?2,?3)",
+                    params![e.account, e.id, serde_json::to_string(e)?],
+                )?;
+            }
+            for link in &record.links {
+                tx.execute(
+                    "INSERT INTO agent_link(body) VALUES (?1)",
+                    [serde_json::to_string(link)?],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -444,6 +537,14 @@ mod tests {
         let tomorrow = d.succ_opt().unwrap();
         db.save("bank", tomorrow, tomorrow, &next)?;
         assert_eq!(db.read()?, s);
+        assert_eq!(db.review_snapshot()?, s);
+        db.save("bank", tomorrow, d, &next)?;
+        assert_eq!(db.read()?, s);
+        assert_eq!(db.review_snapshot()?, next);
+        db.save("bank", tomorrow, tomorrow, &next)?;
+        assert_eq!(db.review_snapshot()?, next);
+        db.save("bank", tomorrow, d, &s)?;
+        assert_eq!(db.review_snapshot()?, s);
         Ok(())
     }
     #[test]

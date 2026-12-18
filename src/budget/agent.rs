@@ -1,7 +1,9 @@
 //! Bank-backed actions. Decisions reference entries and rows in one proposal,
 //! never arbitrary cells, amounts, bank IDs or formulas.
 
-use super::{Budget, History, Plan, Reason, Review, Row, account, finish, label, reviewed};
+use super::{
+    Budget, Evidence, History, Plan, Reason, Review, Row, account, finish, label, reviewed,
+};
 use crate::{Bill, Entry, Kind, Snapshot};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
@@ -65,6 +67,10 @@ fn payment_label<'a>(s: &Snapshot, b: &'a Budget, bill: &Bill, debit: &Entry) ->
 }
 
 impl Link {
+    pub(crate) fn stable(&self) -> bool {
+        !self.entries.iter().any(Entry::is_provisional)
+    }
+
     fn candidates(&self, rows: &[Row]) -> Vec<usize> {
         let Some(target) = &self.row else {
             return vec![];
@@ -152,41 +158,34 @@ pub(crate) struct Work<'a> {
 /// First reserve the operator's reviewed matches and verified links. Subsequent
 /// runs cannot reassign one of these rows or silently drop a changed link.
 pub(crate) fn prepare<'a>(
-    s: &'a Snapshot,
+    evidence: &Evidence<'a>,
     old: &[Row],
     b: &Budget,
     from: NaiveDate,
     until: NaiveDate,
     history: &History,
 ) -> Result<Work<'a>> {
+    let s = evidence.snapshot;
     let mut plan = Plan {
         rows: old.to_vec(),
         ..Plan::default()
     };
     let mut used = HashSet::new();
-    let (mut claimed, financed) = reviewed::resolve(s, b, from, until, &mut plan, &mut used);
+    let (mut claimed, financed) = reviewed::resolve(evidence, b, from, until, &mut plan, &mut used);
     let mut conflicts = Vec::new();
     let window = from..=until;
     // exact targets have priority regardless of the order links were saved
-    let exact: HashSet<_> = old
+    let exact: HashSet<_> = history
+        .links
         .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            history
-                .links
-                .iter()
-                .any(|link| link.row.as_ref() == Some(row))
-        })
-        .map(|(i, _)| i)
+        .filter_map(|link| link.row.as_ref())
         .collect();
     for (index, link) in history.links.iter().enumerate() {
-        let current = |prior: &Entry| {
-            s.entries
-                .iter()
-                .find(|e| e.account == prior.account && e.id == prior.id)
-        };
         if !link.entries.iter().any(|e| {
-            window.contains(&e.date) || current(e).is_some_and(|now| window.contains(&now.date))
+            window.contains(&e.date)
+                || evidence
+                    .current(e)
+                    .is_some_and(|now| window.contains(&now.date))
         }) {
             continue;
         }
@@ -201,7 +200,9 @@ pub(crate) fn prepare<'a>(
             // retain the claim even on conflict so this movement cannot be posted again
             if !claimed.insert((&e.account, &e.id))
                 || b.exclude_accounts.contains(&e.account)
-                || !current(e)
+                || e.date > evidence.today
+                || !evidence
+                    .current(e)
                     .is_some_and(|now| !now.pending && now.amount == e.amount && now.date == e.date)
                 || !account(s, &e.account)
                     .is_ok_and(|a| a.kind == Kind::Bank && Some(a.currency.as_str()) == currency)
@@ -213,7 +214,7 @@ pub(crate) fn prepare<'a>(
         if link.row.is_some() {
             let mut eligible = candidates.iter().copied().filter(|&i| {
                 link.accepts(b, &old[i])
-                    && (!exact.contains(&i) || link.row.as_ref() == Some(&old[i]))
+                    && (!exact.contains(&old[i]) || link.row.as_ref() == Some(&old[i]))
             });
             if let Some(i) = eligible.next()
                 && eligible.next().is_none()
@@ -256,7 +257,15 @@ pub(crate) fn prepare<'a>(
             && !b.exclude_accounts.contains(&e.account)
             && account(s, &e.account)?.kind == Kind::Bank
         {
-            entries.push(e);
+            if e.date > evidence.today {
+                plan.review.push(Review::entry(
+                    Reason::FutureBooking,
+                    e,
+                    &account(s, &e.account)?.currency,
+                ));
+            } else {
+                entries.push(e);
+            }
         }
     }
     Ok(Work {
@@ -540,16 +549,14 @@ impl Work<'_> {
                 }
             };
             self.plan.matched.extend(entries.iter().cloned());
-            // temporary bank references can disappear on a subsequent refresh
-            if !entries.iter().any(Entry::is_provisional) {
-                let currency = Some(account(s, &entries[0].account)?.currency.clone());
-                self.plan.links.push(Link {
-                    entries,
-                    row,
-                    currency,
-                    statement,
-                });
-            }
+            // provisional groups are needed for replay but never saved as active links
+            let currency = Some(account(s, &entries[0].account)?.currency.clone());
+            self.plan.links.push(Link {
+                entries,
+                row,
+                currency,
+                statement,
+            });
         }
         ensure!(
             claimed.len() == self.entries.len(),

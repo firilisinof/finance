@@ -2,7 +2,7 @@ use crate::{Entry, Snapshot, sheets::Row, store::History};
 use anyhow::Result;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) mod agent;
 mod review;
@@ -94,6 +94,9 @@ pub struct Plan {
     pub(crate) links: Vec<agent::Link>,
     #[serde(skip)]
     pub(crate) paid: std::collections::HashSet<usize>,
+    /// Original row index for each sorted target. New rows start after the input.
+    #[serde(skip)]
+    pub(crate) origins: Vec<usize>,
     pub added: usize,
     pub updated: usize,
 }
@@ -200,14 +203,43 @@ fn label<'a>(b: &'a Budget, e: &'a Entry) -> &'a str {
         .trim()
 }
 
+/// One run date and one lookup table shared by every month and replay.
+pub struct Evidence<'a> {
+    snapshot: &'a Snapshot,
+    today: NaiveDate,
+    entries: HashMap<(&'a str, &'a str), &'a Entry>,
+}
+
+impl<'a> Evidence<'a> {
+    pub fn new(snapshot: &'a Snapshot, today: NaiveDate) -> Self {
+        let entries = snapshot
+            .entries
+            .iter()
+            .map(|e| ((e.account.as_str(), e.id.as_str()), e))
+            .collect();
+        Self {
+            snapshot,
+            today,
+            entries,
+        }
+    }
+
+    pub(crate) fn current(&self, prior: &Entry) -> Option<&'a Entry> {
+        self.entries
+            .get(&(prior.account.as_str(), prior.id.as_str()))
+            .copied()
+    }
+}
+
 pub fn plan(
-    s: &Snapshot,
+    evidence: &Evidence<'_>,
     old: &[Row],
     b: &Budget,
     from: NaiveDate,
     until: NaiveDate,
     history: &History,
 ) -> Result<Plan> {
+    let s = evidence.snapshot;
     ensure!(from <= until, "invalid reconciliation window");
     let agent::Work {
         mut plan,
@@ -215,12 +247,12 @@ pub fn plan(
         financed,
         entries,
         conflicts,
-    } = agent::prepare(s, old, b, from, until, history)?;
+    } = agent::prepare(evidence, old, b, from, until, history)?;
     if !conflicts.is_empty() {
         return Ok(plan);
     }
     let p = &mut plan;
-    for e in entries {
+    for &e in &entries {
         let a = account(s, &e.account)?;
         let currency = &a.currency;
         let name = label(b, e);
@@ -241,8 +273,8 @@ pub fn plan(
             continue;
         }
         if b.transfers.contains(&e.description) {
-            let pair = s
-                .entries
+            // only unclaimed movements in this review month can form a pair
+            let pair = entries
                 .iter()
                 .filter(|other| {
                     !other.pending
@@ -440,9 +472,19 @@ fn finish(
             _ => p.review.push(Review::bill(Reason::AmbiguousBill, bill)),
         }
     }
-    p.rows.sort_by_key(|r| std::cmp::Reverse(r.date));
+    if p.added != 0 || p.updated != 0 {
+        // all edits replace their original slot or append until this final sort
+        let mut indexed: Vec<_> = p.rows.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(_, row)| std::cmp::Reverse(row.date));
+        (p.origins, p.rows) = indexed.into_iter().unzip();
+    }
     Ok(p)
 }
+#[cfg(test)]
+fn fixture(s: &Snapshot) -> Evidence<'_> {
+    Evidence::new(s, NaiveDate::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,11 +581,11 @@ mod tests {
         let b = sheet_budget();
         let mut s = sample();
         let old = [confirmed(4, "Shopping (cash)", -1500)];
-        let p = plan(&s, &old, &b, day(1), day(31), &History::new())?;
+        let p = plan(&fixture(&s), &old, &b, day(1), day(31), &History::new())?;
         assert!(p.matched.is_empty());
         assert_eq!(reasons(&p), [Reason::AmbiguousEstimate]);
         s.entries[0].description = "Fake (Cash)".into();
-        let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        let p = plan(&fixture(&s), &[], &b, day(1), day(31), &History::new())?;
         assert!(p.rows.is_empty());
         assert_eq!(reasons(&p), [Reason::CashLabel]);
         Ok(())
@@ -577,7 +619,7 @@ mod tests {
         b.aliases.insert("Gym".into(), "Monthly fee".into());
         let s = sample();
         let p = plan(
-            &s,
+            &fixture(&s),
             &[row(6, "Monthly fee", -1500)],
             &b,
             day(1),
@@ -592,7 +634,7 @@ mod tests {
                 ..row(4, "Monthly fee", -1500)
             }
         );
-        let again = plan(&s, &p.rows, &b, day(1), day(31), &History::new())?;
+        let again = plan(&fixture(&s), &p.rows, &b, day(1), day(31), &History::new())?;
         assert_eq!((again.added, again.updated), (0, 0));
         assert_eq!(again.rows, p.rows);
         Ok(())
@@ -626,7 +668,8 @@ mod tests {
         "#,
         )?;
         let existing = [confirmed(4, "Converted money", 1500)];
-        let check = |s: &Snapshot| plan(s, &existing, &b, day(1), day(31), &History::new());
+        let check =
+            |s: &Snapshot| plan(&fixture(s), &existing, &b, day(1), day(31), &History::new());
         let p = check(&s)?;
         assert!(p.review.is_empty());
         assert_eq!(p.rows, existing);
@@ -665,7 +708,9 @@ mod tests {
             ]
         "#,
         )?;
-        let check = |s: &Snapshot, old: &[Row]| plan(s, old, &b, day(1), day(31), &History::new());
+        let check = |s: &Snapshot, old: &[Row]| {
+            plan(&fixture(s), old, &b, day(1), day(31), &History::new())
+        };
         let expense = confirmed(3, "Store", -4000);
         let p = check(&s, std::slice::from_ref(&expense))?;
         assert!(p.review.is_empty());
@@ -698,7 +743,7 @@ mod tests {
                 .is_empty()
         );
         let unreviewed = plan(
-            &s,
+            &fixture(&s),
             &[],
             &Budget::default(),
             day(1),
@@ -741,8 +786,9 @@ mod tests {
         "#,
         )?;
         let paid = confirmed(5, "Card (partial)", -1500);
-        let check =
-            |s: &Snapshot, rows: &[Row]| plan(s, rows, &b, day(1), day(31), &History::new());
+        let check = |s: &Snapshot, rows: &[Row]| {
+            plan(&fixture(s), rows, &b, day(1), day(31), &History::new())
+        };
         let rows = std::slice::from_ref(&paid);
         let p = check(&s, rows)?;
         assert!(p.review.is_empty());
@@ -817,11 +863,11 @@ mod tests {
         let mut b = Budget::default();
         b.transfers.push("transfer".into());
         b.card_labels.insert("cc".into(), "Card".into());
-        let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        let p = plan(&fixture(&s), &[], &b, day(1), day(31), &History::new())?;
         assert_eq!(p.rows, vec![row(18, "Card", -1700)]);
         assert!(p.review.is_empty());
         s.bills[0].needs_review = true;
-        let disputed = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        let disputed = plan(&fixture(&s), &[], &b, day(1), day(31), &History::new())?;
         assert!(disputed.rows.is_empty());
         assert_eq!(disputed.review.len(), 1);
         Ok(())
@@ -835,7 +881,7 @@ mod tests {
         });
         let old = [row(4, "Gym", -1500), row(4, "Gym", -1500)];
         let b = Budget::default();
-        let p = plan(&s, &old, &b, day(1), day(31), &History::new())?;
+        let p = plan(&fixture(&s), &old, &b, day(1), day(31), &History::new())?;
         assert_eq!(reasons(&p), [Reason::AmbiguousEstimate; 2]);
         let unique: std::collections::BTreeSet<_> = p.review.iter().collect();
         assert_eq!(
@@ -877,7 +923,14 @@ mod tests {
             action.transfer.credit={account="b", id="2"}
             "#,
         )?;
-        let p = plan(&sample(), &[], &b, day(1), day(31), &History::new())?;
+        let p = plan(
+            &fixture(&sample()),
+            &[],
+            &b,
+            day(1),
+            day(31),
+            &History::new(),
+        )?;
         assert_eq!(reasons(&p), [Reason::ReviewedTransferMismatch; 2]);
         let items: std::collections::BTreeSet<_> = p.review.iter().collect();
         assert_eq!(items.len(), 2);
@@ -900,9 +953,9 @@ mod tests {
             ..s.entries[0].clone()
         }];
         let b = Budget::default();
-        let january = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        let january = plan(&fixture(&s), &[], &b, day(1), day(31), &History::new())?;
         let february = plan(
-            &s,
+            &fixture(&s),
             &[],
             &b,
             "2026-02-01".parse()?,
@@ -926,7 +979,7 @@ mod tests {
             ..row(4, "My label", -1500)
         };
         let p = plan(
-            &s,
+            &fixture(&s),
             std::slice::from_ref(&old),
             &Budget::default(),
             day(1),
@@ -939,7 +992,7 @@ mod tests {
             .insert(("a".into(), "1".into()), s.entries[0].clone());
         s.entries[0].amount = -1510;
         let p = plan(
-            &s,
+            &fixture(&s),
             std::slice::from_ref(&old),
             &Budget::default(),
             day(1),
@@ -976,7 +1029,7 @@ mod coverage {
             bill_month: None,
         });
         let p = plan(
-            &s,
+            &fixture(&s),
             &[],
             &Budget::default(),
             "2026-01-01".parse().unwrap(),
@@ -1013,7 +1066,7 @@ mod coverage {
             ..Budget::default()
         };
         let p = plan(
-            &s,
+            &fixture(&s),
             &[],
             &b,
             "2026-01-01".parse().unwrap(),

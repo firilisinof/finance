@@ -11,6 +11,8 @@ use std::fmt;
 pub enum Reason {
     /// A booked movement of zero cannot be written to the ledger.
     ZeroAmount,
+    /// A bank movement is marked booked after the current run date.
+    FutureBooking,
     /// The bank description and its alias are blank.
     MissingDescription,
     /// A bank movement carries the label reserved for sheet cash.
@@ -63,6 +65,7 @@ impl Reason {
     /// Human-readable reason without the record's identifiers.
     pub fn describe(self) -> &'static str {
         match self {
+            Self::FutureBooking => "bank movement has a future booking date",
             Self::ZeroAmount => "zero amount",
             Self::MissingDescription => "missing description",
             Self::CashLabel => "bank movement uses the cash label",

@@ -29,6 +29,7 @@
             rust-analyzer
             pkg-config
             sqlite
+            jq
           ];
         };
       });

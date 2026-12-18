@@ -14,7 +14,7 @@ Finance stores imported records and reconciliation history in a private database
 - Google Sheets hosts the operator’s private budget. A preview reads the sheet. Writing changes requires a separate option.
 - If notifications are enabled, Telegram receives a summary that can include balances, spending projections, bank names and financing details. When a conflict blocks the forecast, the message can show up to six reasons with dates and amounts, plus the number of remaining issues. Account and transaction IDs stay in the local report.
 - The optional [agent runner](docs/agent.md) sends balances, account names, transaction dates, amounts and descriptions, sheet rows, bills, proposed changes and any operator context to the configured Codex service, including during previews. The proposal omits provider identifiers and credentials. Free text can still contain personal information. The runner removes its local temporary files on exit. The model service has its own retention policy.
-- Finance stores verified groups and transfers in the private SQLite database. Keep proposals, replies, clarification questions and local reports private.
+- Finance stores verified groups and transfers in the private SQLite database. An interrupted reconciliation leaves a recovery record with the reviewed evidence and fingerprints of the expected sheet states. Keep this database, backups, the dedicated Codex login, proposals, replies, clarification questions and local reports private.
 
 The operator does not sell personal financial data or use it for advertising. The public source repository contains no personal financial records from the installation.
 

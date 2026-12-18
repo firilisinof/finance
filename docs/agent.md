@@ -28,7 +28,16 @@ export FINANCE_CONFIG=/private/budget.toml
 finance-agent --context /private/budget-rules.txt > /private/preview.json
 ```
 
-The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance and an authenticated Codex CLI on PATH. It sends a private proposal and optional operator context to Codex. Use a dedicated account with no bank credentials. Keep context outside the repository. Include conventions, prior confirmations and relevant receipt evidence. Leave out secrets, account numbers and raw statements. The runner does not search email or the wiki.
+The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance, jq and Codex CLI. The Nix package supplies jq. Use a dedicated Codex login with no banking credentials. With Codex CLI 0.174.0, initialize it once as the user that runs the review.
+
+```sh
+umask 077
+export FINANCE_CODEX_HOME="$HOME/.local/share/finance-codex"
+mkdir -p "$FINANCE_CODEX_HOME"
+CODEX_HOME="$FINANCE_CODEX_HOME" codex login --device-auth
+```
+
+The runner sends the proposal and optional guidance to Codex even during previews. Keep guidance outside the repository. Include conventions, prior confirmations and relevant receipt evidence. Leave out secrets, account numbers and raw statements. The runner uses a temporary home and a clean environment with the dedicated login. It ignores user configuration and rules, disables shell access, plugins, hooks, apps and web search, and requests a read-only sandbox. It rejects incomplete turns, unexpected events and reported tool calls before submitting a reply. This check occurs after the model runs. Use a trusted CLI and service account, and test with synthetic data after upgrading the CLI.
 
 The agent reviews a fresh snapshot each time. Pass `--apply` to allow a successful review to write. Add `--notify` for one Telegram summary. Replace the scheduled direct daily invocation with the runner after the import. Running a second writer in parallel can defeat review. Use a service timeout and retain the result privately, including when delivery fails with exit status 3.
 
@@ -102,7 +111,20 @@ Each entry needs exactly one decision. A target row can be used once. If a match
 
 Finance re-reads the inputs under the job lock and checks a SHA-256 digest that includes the workbook identity, cells, bank data, budget configuration and prior matches. A digest detects stale input. It cannot authenticate the decision maker. Protect the reply file and the account that can invoke the executor.
 
-The private execution result includes proposed rows under `changes` and the projected `difference_after`. Finance checks the confirmed totals and simulates a replay for every approved month before writing the first batch. A replay must produce no edits or new conflicts. It verifies the changed rows and protected cells after each batch, then saves stable matches in SQLite. Provisional bank references require fresh review. Different months can succeed independently. After a failure inspect the affected tabs and generate a new proposal before retrying.
+The private execution result includes proposed rows under `changes` and the projected `difference_after`. Finance checks the confirmed totals and simulates a replay for every approved month before writing the first batch. A replay must produce no edits or new conflicts. It retains provisional group members during replay and saves only stable groups for later runs. A match with no row changes preserves manual order. The executor rechecks calculated opening balances before recording a match or writing a batch.
+
+### Recover an interrupted batch
+
+Finance saves a private record of the expected before and after states and the reviewed evidence before sending each reconciliation batch. It verifies the workbook, sheet, row positions, values, formulas and helpers before recording the matches and clearing that record in one SQLite transaction. If a write or verification fails, stop other edits and run `finance recover --json`. A pending batch blocks another reconciliation.
+
+| State | Operator action |
+|---|---|
+| `none` | No unresolved request. Inspect any earlier completed months and request a fresh proposal. |
+| `written` | Check the affected tab. If `opening_changed` is true, investigate and restore the reviewed carry-in before proceeding. Run `finance recover --apply --json` to record the original matches. |
+| `unchanged` | Confirm the remote request has finished. Use `finance recover --apply --json` to clear the attempt without recording any matches. |
+| `diverged` | Preserve a copy and compare the affected tab with the reviewed state and version history. Resolve the discrepancy before trying recovery again. Finance refuses to guess. |
+
+Recovery never sends a sheet edit. Earlier months may already have succeeded. Review a new proposal before resuming.
 
 Saved matches survive row reordering and bank description changes. Finance looks for the original row first. For an ordinary row it also accepts a unique description change with the same date, signed amount, currency and confirmed status. It preserves the new wording. A change between proposal and execution still invalidates the snapshot.
 
@@ -110,7 +132,7 @@ When `saved_conflicts` is nonempty, defer and ask the operator to compare the sa
 
 ### Reopen a conflicting match
 
-If a correction makes the old link obsolete, inspect a fresh proposal. Copy its snapshot digest, the month's first day and the zero-based index in that month's `saved_conflicts`. The operator can preview the result with this command.
+If a correction makes the old link obsolete, inspect a fresh proposal. For a month outside the daily window, use `finance propose --month 2028-04-01 --json`. This inspection digest works only for reopening that month's conflicts. It cannot authorize execution. Copy the digest, the month's first day and the zero-based index in that month's `saved_conflicts`. The operator can preview the result with this command.
 
 ```sh
 finance reopen-match --snapshot "$snapshot" --month 2028-04-01 --conflict 0 --json

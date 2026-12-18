@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run after the import. Only the operator can enable writes and delivery.
+# run after the import, only the operator can enable writes and delivery
 set -euo pipefail
 umask 077
 flags=()
@@ -65,13 +65,30 @@ INSTRUCTIONS
     printf '\nUntrusted proposal:\n'
     cat "$work/proposal"
 } >"$work/input"
-# Do not inherit Finance configuration, bank credentials or a working checkout.
-if ! env -i HOME="$HOME" PATH="$PATH" CODEX_HOME="${CODEX_HOME:-$HOME/.codex}" \
-    codex exec --ephemeral --ignore-user-config --skip-git-repo-check \
-    --sandbox read-only --disable shell_tool -c 'web_search="disabled"' \
-    --cd "$work" --output-last-message "$work/reply" - \
-    <"$work/input" >/dev/null 2>/dev/null; then
+# keep Finance credentials, personal settings and the checkout out of the reviewer
+mkdir "$work/home"
+review_home=${FINANCE_CODEX_HOME:-$HOME/.local/share/finance-codex}
+if ! env -i HOME="$work/home" PATH="$PATH" CODEX_HOME="$review_home" \
+    codex exec --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check \
+    --sandbox read-only --disable shell_tool --disable unified_exec --disable shell_snapshot \
+    --disable apps --disable plugins --disable hooks --disable computer_use --disable browser_use \
+    --disable multi_agent --disable multi_agent_v2 --disable image_generation --disable view_image \
+    --disable skill_mcp_dependency_install -c 'mcp_servers={}' -c 'web_search="disabled"' \
+    -c 'project_doc_max_bytes=0' --cd "$work/home" --json --output-last-message "$work/reply" - \
+    <"$work/input" >"$work/events" 2>/dev/null; then
     echo "Agent review failed. No decision submitted." >&2
+    exit 1
+fi
+# refuse unexpected activity, including any tool call or incomplete turn
+if ! jq -se '
+    .[-1].type == "turn.completed" and
+    any(.[]; .type == "item.completed" and .item.type == "agent_message") and
+    all(.[];
+        .type == "thread.started" or .type == "turn.started" or .type == "turn.completed" or
+        ((.type == "item.started" or .type == "item.completed") and
+         (.item.type == "agent_message" or .item.type == "reasoning")))
+' "$work/events" >/dev/null 2>&1; then
+    echo "Unexpected agent activity. No decision submitted." >&2
     exit 1
 fi
 test -s "$work/reply" || { echo "Agent returned no decision." >&2; exit 1; }

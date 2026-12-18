@@ -1,6 +1,18 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::process::{Command, Output};
+use std::sync::LazyLock;
+
+// keep every CLI subprocess near noon on the same UTC date across midnight
+static CLOCK: LazyLock<(chrono::NaiveDate, String)> = LazyLock::new(|| {
+    use chrono::Timelike;
+    let now = chrono::Utc::now();
+    (now.date_naive(), format!("UTC{:+}", now.hour() as i32 - 12))
+});
+
+fn test_day() -> chrono::NaiveDate {
+    CLOCK.0
+}
 
 /// Writers of fake executables exclude every spawn. On Linux a child forked by
 /// another thread can briefly inherit the open write handle, and executing the
@@ -35,6 +47,7 @@ impl Sandbox {
         let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         Command::new(env!("CARGO_BIN_EXE_finance"))
             .env_clear()
+            .env("TZ", &CLOCK.1)
             // the fake gog needs coreutils from the Nix sandbox
             .env("PATH", std::env::var_os("PATH").unwrap())
             .args([
@@ -216,11 +229,10 @@ fn no_unattended_authorization_or_delivery_on_empty_settings() {
 #[cfg(unix)]
 #[test]
 fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
-    use chrono::Local;
     let s = Sandbox::new();
     fake_sheet(&s);
     let dir = s.0.path();
-    let now = Local::now().date_naive();
+    let now = test_day();
     let name = finance::sheets::tab_title(now);
     let path = dir.join("fake-gog");
     write_script(
@@ -325,11 +337,11 @@ fn sync_declines_to_overlap_a_ledger_job() {
 #[cfg(unix)]
 #[test]
 fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
-    use chrono::{Datelike, Local, Months, NaiveDate};
+    use chrono::{Datelike, Months, NaiveDate};
     let s = Sandbox::new();
     fake_sheet(&s);
     let dir = s.0.path();
-    let today = Local::now().date_naive();
+    let today = test_day();
     let current = today.with_day(1).unwrap();
     let opening = current.checked_sub_months(Months::new(2)).unwrap();
     let last = current.checked_sub_months(Months::new(1)).unwrap();
@@ -407,7 +419,7 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
 fn agent_sandbox() -> Sandbox {
     let s = Sandbox::new();
     fake_sheet(&s);
-    let today = chrono::Local::now().date_naive();
+    let today = test_day();
     let dir = s.0.path();
     let path = dir.join("fake-gog");
     write_script(
@@ -520,8 +532,11 @@ fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
             .arg(dir.join("notes"))
             .arg("--apply")
             .env_clear()
+            .env("TZ", &CLOCK.1)
             .env("HOME", dir)
             .env("TMPDIR", dir)
+            .env("CODEX_HOME", dir.join("personal"))
+            .env("CREDENTIALS_DIRECTORY", dir.join("private"))
             .env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
@@ -536,10 +551,20 @@ fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
             r#"#!/bin/sh
 set -eu
 test -z "${{FINANCE_CONFIG:-}}"
+test -z "${{CREDENTIALS_DIRECTORY:-}}"
+test "$HOME" != "${{0%/*}}"
+test "$CODEX_HOME" = "${{0%/*}}/.local/share/finance-codex"
+for flag in --ignore-user-config --ignore-rules --ephemeral --json "disable shell_tool" "disable plugins" "disable apps" "disable hooks" "sandbox read-only" "mcp_servers={{}}"; do
+    case " $* " in *"$flag "*) ;; *) exit 5;; esac
+done
 while test "$1" != "--output-last-message"; do shift; done
-cat >"$HOME/model-input"
+cat >"${{0%/*}}/model-input"
 echo 'model diagnostics' >&2
-echo 'not JSON'
+echo '{{"type":"thread.started"}}'
+echo '{{"type":"turn.started"}}'
+if test -e "${{0%/*}}/tool"; then echo '{{"type":"item.completed","item":{{"type":"command_execution"}}}}'; fi
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"not JSON"}}}}'
+echo '{{"type":"turn.completed"}}'
 echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"$2"
 "#
         ),
@@ -558,6 +583,11 @@ echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"
     let prompt = fs::read_to_string(dir.join("model-input")).unwrap();
     assert!(prompt.contains("Review the combined deposit") && prompt.contains(&snapshot));
     assert!(!prompt.contains("private-entry"));
+    fs::write(dir.join("tool"), "").unwrap();
+    let out = runner();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("model diagnostics"));
     write_script(
         &dir.join("codex"),
         "#!/bin/sh\necho 'sensitive text' >&2\nexit 8\n",
@@ -619,7 +649,7 @@ fn the_agent_must_account_for_a_balance_gap_before_writing() {
         .unwrap()
         .remove("expected_difference");
     let config = dir.join("finance.toml");
-    let today = chrono::Local::now().date_naive();
+    let today = test_day();
     let prior = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -713,7 +743,7 @@ fn card_payments_require_an_explicit_decision_and_survive_a_refresh() {
     .unwrap();
     let fixture = dir.join("example.json");
     let mut data: Value = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
-    let today = chrono::Local::now().date_naive();
+    let today = test_day();
     data["accounts"].as_array_mut().unwrap().push(json!({
         "id":"private-card","kind":"card","name":"Example","currency":"EUR","balance":0
     }));
@@ -838,3 +868,7 @@ fn only_an_operator_can_reopen_a_current_conflict_for_a_fresh_match() {
     assert_eq!(s.json(&["propose"])["months"][0]["entries"], json!([]));
     assert!(!dir.join("batch").exists());
 }
+
+#[cfg(unix)]
+#[path = "cli/review.rs"]
+mod review;

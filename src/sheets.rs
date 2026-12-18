@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Row {
     pub date: NaiveDate,
     pub description: String,
@@ -355,17 +355,47 @@ fn sorted(rows: &[Row]) -> Vec<Row> {
     result
 }
 
-fn changes(month: &Month, after: &[Row]) -> Result<Vec<Edit>> {
+// use the planner's one-to-one mapping for confirmed estimates, including
+// estimates with identical labels, without weakening formula protection
+fn planned_origins(month: &Month, desired: &[Row], order: &[usize]) -> Result<Vec<Option<usize>>> {
     ensure!(
-        month.rows.len() == month.positions.len(),
-        "source snapshot was modified, re-read the month"
+        desired.len() == order.len() && desired.len() >= month.rows.len(),
+        "incomplete planned row mapping"
     );
-    let capacity = month.grid.as_array().context("missing ledger rows")?.len() - FIRST_ENTRY;
-    ensure!(after.len() <= capacity, "monthly helper range is full");
-    if after == month.rows {
-        return Ok(vec![]);
+    let mut seen = vec![false; order.len()];
+    let mut originals = Vec::with_capacity(order.len());
+    for (&index, target) in order.iter().zip(desired) {
+        ensure!(
+            index < seen.len() && !seen[index],
+            "invalid planned row mapping"
+        );
+        seen[index] = true;
+        let Some(old) = month.rows.get(index) else {
+            originals.push(None);
+            continue;
+        };
+        let pos = month.positions[index];
+        if old != target {
+            ensure!(
+                old.estimated && month.grid[pos][AMOUNT].is_number(),
+                "confirmed or formula row {} was modified",
+                sheet_row(pos)
+            );
+            ensure!(
+                old.currency == target.currency
+                    && old.description == target.description
+                    && old.amount.signum() == target.amount.signum()
+                    && (target.estimated || old.amount == target.amount),
+                "invalid change at row {}",
+                sheet_row(pos)
+            );
+        }
+        originals.push(Some(pos));
     }
-    let desired = sorted(after);
+    Ok(originals)
+}
+
+fn infer_origins(month: &Month, desired: &[Row]) -> Result<Vec<Option<usize>>> {
     let mut originals = vec![None; desired.len()];
     let mut changed = Vec::new();
     for (i, old) in month.rows.iter().enumerate() {
@@ -401,6 +431,31 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Edit>> {
         originals[j] = Some(pos);
     }
 
+    Ok(originals)
+}
+
+fn changes(month: &Month, after: &[Row]) -> Result<Vec<Edit>> {
+    mapped_changes(month, after, &[])
+}
+
+fn mapped_changes(month: &Month, after: &[Row], order: &[usize]) -> Result<Vec<Edit>> {
+    ensure!(
+        month.rows.len() == month.positions.len(),
+        "source snapshot was modified, re-read the month"
+    );
+    let capacity = month.grid.as_array().context("missing ledger rows")?.len() - FIRST_ENTRY;
+    ensure!(after.len() <= capacity, "monthly helper range is full");
+    if after == month.rows {
+        return Ok(vec![]);
+    }
+    let desired = sorted(after);
+    let originals = if order.is_empty() {
+        infer_origins(month, &desired)?
+    } else {
+        ensure!(after == desired, "planned row order changed");
+        planned_origins(month, &desired, order)?
+    };
+
     // keep the same occupied rows plus as many free slots as we need
     let mut slots = month.positions.clone();
     slots.extend(
@@ -435,6 +490,48 @@ fn changes(month: &Month, after: &[Row]) -> Result<Vec<Edit>> {
         });
     }
     Ok(result)
+}
+
+/// Parse the JSON decimal directly. Calculated carry-ins must be strictly
+/// within 0.00001 of a cent and below the sheet's 12-digit magnitude limit.
+fn carry_in(value: &Value) -> Option<i64> {
+    let raw = value.as_number()?.to_string();
+    let unsigned = raw.trim_start_matches('-');
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(0);
+    }
+    let places = i64::try_from(significant.len()).ok()? - i64::try_from(fraction.len()).ok()?
+        + i64::from(exponent)
+        + 2;
+    if places <= -5 {
+        return Some(0);
+    }
+    if places == 0
+        && significant.starts_with("99999")
+        && significant.trim_end_matches('0').len() > 5
+    {
+        return Some(if raw.starts_with('-') { -1 } else { 1 });
+    }
+    if !(1..=14).contains(&places) {
+        return None;
+    }
+    let count = usize::try_from(places).ok()?;
+    let (units, tail) = significant.split_at(count.min(significant.len()));
+    let mut cents = format!("{units:0<count$}").parse::<i64>().ok()?;
+    let tail = tail.trim_end_matches('0');
+    if tail.starts_with("99999") && tail.len() > 5 {
+        cents += 1;
+    } else if !tail.is_empty() && !tail.starts_with("00000") {
+        return None;
+    }
+    (cents < 100_000_000_000_000).then_some(if raw.starts_with('-') { -cents } else { cents })
 }
 
 fn spreadsheet_id(url: &str) -> Result<&str> {
@@ -490,6 +587,88 @@ impl Config {
     }
 }
 
+/// Bind a recovery record to the workbook, sheet, occupied grid positions,
+/// typed rows, protected cells and formula locations without storing the grid.
+impl Month {
+    fn state(&self, rows: &[Row], edits: &[Edit]) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let grid = self.grid.as_array().context("missing ledger rows")?;
+        let mut positions = self.positions.clone();
+        let mut formulas: Vec<_> = grid
+            .iter()
+            .map(|r| r[AMOUNT].as_str().filter(|s| !s.is_empty()))
+            .collect();
+        for edit in edits {
+            formulas[edit.index] = edit.formula();
+            positions.push(edit.index);
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let helpers = grid
+            .iter()
+            .skip(FIRST_ENTRY)
+            .map(|r| (&r[BRL_HELPER], &r[EUR_HELPER]))
+            .collect::<Vec<_>>();
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                "finance-sheet-v1",
+                &self.book,
+                &self.tab,
+                self.month,
+                &grid[..FIRST_ENTRY],
+                positions,
+                rows,
+                formulas,
+                helpers,
+            ),
+        )?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    pub(crate) fn fingerprint(&self) -> Result<String> {
+        self.state(&self.rows, &[])
+    }
+}
+
+/// The exact edits validated during preflight, including the selected source rows.
+pub(crate) struct Batch<'a> {
+    pub before: &'a Month,
+    pub plan: &'a crate::budget::Plan,
+    edits: Vec<Edit>,
+}
+
+impl<'a> Batch<'a> {
+    pub(crate) fn new(before: &'a Month, plan: &'a crate::budget::Plan) -> Result<Self> {
+        let edits = mapped_changes(before, &plan.rows, &plan.origins)?;
+        Ok(Self {
+            before,
+            plan,
+            edits,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.edits.len()
+    }
+
+    pub(crate) fn expected(&self) -> Result<String> {
+        self.before.state(&sorted(&self.plan.rows), &self.edits)
+    }
+
+    pub(crate) fn submit(&self, book: &Workbook<'_>) -> Result<()> {
+        book.submit(self.before, &self.plan.rows, &self.edits)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub(crate) struct Opening {
+    month: NaiveDate,
+    tab: u32,
+    pub balances: BTreeMap<String, i64>,
+}
+
 /// A multi-month preview shares one metadata request. Writes recheck the target.
 pub struct Workbook<'a> {
     config: &'a Config,
@@ -509,9 +688,10 @@ impl<'a> Workbook<'a> {
         self.tabs.keys().copied().collect()
     }
 
-    /// Read calculated carry-in values once at the beginning of the review window.
-    pub(crate) fn opening(&self, month: &Month) -> Result<BTreeMap<String, i64>> {
-        let range = format!("'{}'!E11:F12", month.tab.title);
+    /// Calculated balances can change even if the formula text stays the same.
+    pub(crate) fn opening(&self, month: NaiveDate) -> Result<Opening> {
+        let tab = self.tabs.get(&month).context("missing opening tab")?;
+        let range = format!("'{}'!E11:F12", tab.title);
         let result = self.config.query(
             "get",
             &self.book,
@@ -524,17 +704,30 @@ impl<'a> Workbook<'a> {
                 row[1].as_str() == Some(currency),
                 "unexpected carry-in currency for {currency}"
             );
-            let amount = row[0]
-                .as_f64()
-                .context("missing numeric carry-in balance")?
-                * 100.0;
-            ensure!(
-                amount.abs() < 1e14 && (amount - amount.round()).abs() < 1e-5,
-                "invalid carry-in amount for {currency}"
-            );
-            opening.insert(currency.to_string(), amount.round() as i64);
+            let amount = carry_in(&row[0])
+                .with_context(|| format!("invalid carry-in amount for {currency}"))?;
+            opening.insert(currency.to_string(), amount);
         }
-        Ok(opening)
+        Ok(Opening {
+            month,
+            tab: tab.id,
+            balances: opening,
+        })
+    }
+
+    pub(crate) fn opening_matches(&self, expected: Option<&Opening>) -> Result<bool> {
+        match expected {
+            Some(value) => Ok(self.opening(value.month)? == *value),
+            None => Ok(true),
+        }
+    }
+
+    pub(crate) fn verify_opening(&self, expected: Option<&Opening>) -> Result<()> {
+        ensure!(
+            self.opening_matches(expected)?,
+            "calculated carry-in changed, request a fresh proposal"
+        );
+        Ok(())
     }
 
     /// Read a single monthly tab and retain the original cells for conflict detection.
@@ -598,6 +791,10 @@ impl<'a> Workbook<'a> {
             return Ok(());
         }
         self.verify_unchanged(before)?;
+        self.submit(before, after, &edits)
+    }
+
+    fn submit(&self, before: &Month, after: &[Row], edits: &[Edit]) -> Result<()> {
         let batch: Vec<_> = edits.iter().map(|e| e.request(before.tab.id)).collect();
         let mut child = self
             .config
@@ -624,7 +821,7 @@ impl<'a> Workbook<'a> {
             .recheck(before)
             .context("could not verify batch, re-read before retry")?;
         ensure!(
-            verified.rows == sorted(after) && protected_cells_match(before, &verified, &edits),
+            verified.fingerprint()? == before.state(&sorted(after), edits)?,
             "sheet values differ after batch, inspect the month before retrying"
         );
         Ok(())
@@ -634,24 +831,4 @@ impl<'a> Workbook<'a> {
 /// Check a proposed month without writing and return the number of row edits.
 pub fn validate(before: &Month, after: &[Row]) -> Result<usize> {
     Ok(changes(before, after)?.len())
-}
-
-/// Carry rows, amount formulas and currency helpers must survive the batch.
-fn protected_cells_match(before: &Month, after: &Month, edits: &[Edit]) -> bool {
-    let (Some(source), Some(actual)) = (before.grid.as_array(), after.grid.as_array()) else {
-        return false;
-    };
-    if source.len() != actual.len() || source[..FIRST_ENTRY] != actual[..FIRST_ENTRY] {
-        return false;
-    }
-    let mut formulas: Vec<_> = source.iter().map(|r| r[AMOUNT].as_str()).collect();
-    for edit in edits {
-        formulas[edit.index] = edit.formula();
-    }
-    (FIRST_ENTRY..source.len()).all(|i| {
-        actual[i][AMOUNT].as_str().filter(|s| !s.is_empty())
-            == formulas[i].filter(|s| !s.is_empty())
-            && source[i][BRL_HELPER] == actual[i][BRL_HELPER]
-            && source[i][EUR_HELPER] == actual[i][EUR_HELPER]
-    })
 }

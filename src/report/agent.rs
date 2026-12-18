@@ -5,9 +5,10 @@ use super::{Daily, Window, last_day};
 use crate::{
     budget::{
         self,
-        agent::{Decision, confirmed_totals, prepare},
+        agent::{Conflict, Decision, confirmed_totals, prepare},
     },
     config::Settings,
+    sheets::Opening,
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -73,11 +74,9 @@ impl Window<'_> {
 
     /// Confirmed sheet balance minus bank balances and counted cash. Each
     /// currency stands alone. Carry forward only the first month's opening.
-    fn difference(&self) -> Result<Difference> {
+    fn difference(&self, opening: &Opening) -> Result<Difference> {
         let mut rows = self.cash.clone();
-        let mut difference = self
-            .book
-            .opening(self.months.first().context("no review month")?)?;
+        let mut difference = opening.balances.clone();
         for entry in self
             .months
             .iter()
@@ -110,23 +109,105 @@ impl Window<'_> {
     }
 }
 
+fn describe_conflicts(
+    window: &Window<'_>,
+    evidence: &budget::Evidence<'_>,
+    conflicts: &[Conflict],
+) -> Vec<Value> {
+    let accounts = &window.snapshot.accounts;
+    conflicts
+        .iter()
+        .map(|conflict| {
+            let link = &window.history.links[conflict.link];
+            let movements = link
+                .entries
+                .iter()
+                .map(|prior| {
+                    let current = evidence.current(prior);
+                    json!({
+                        "source": accounts.iter().position(|a| a.id == prior.account),
+                        "saved_date": prior.date, "saved_amount": prior.amount,
+                        "current": current.map(|e| json!({"date":e.date,"amount":e.amount,
+                            "pending":e.pending,"description":e.description}))
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({"reason":conflict.reason, "previous_row":link.row,
+                "candidate_rows":conflict.candidates, "evidence":movements})
+        })
+        .collect::<Vec<_>>()
+}
+
+/// Single-tab inspection has a separate digest domain. It cannot authorize execution.
+fn inspection<'a>(
+    conf: &'a Settings,
+    store: &Store,
+    today: NaiveDate,
+    month: NaiveDate,
+) -> Result<(Window<'a>, Opening, String)> {
+    use chrono::Datelike;
+    ensure!(month.day() == 1, "specify the first day of a month");
+    crate::app::require_fresh(store, today)?;
+    let book = crate::sheets::Workbook::open(conf.sheets()?)?;
+    let before = book.read(month)?;
+    let opening = book.opening(month)?;
+    let window = Window {
+        book,
+        conf,
+        today,
+        end: last_day(month)?,
+        snapshot: store.review_snapshot()?,
+        history: store.history()?,
+        cash: Vec::new(),
+        months: vec![before],
+    };
+    let token = format!("month-{}", window.fingerprint(&opening.balances)?);
+    Ok((window, opening, token))
+}
+
+pub fn inspect(
+    conf: &Settings,
+    store: &Store,
+    today: NaiveDate,
+    month: NaiveDate,
+) -> Result<Value> {
+    let (window, _, token) = inspection(conf, store, today, month)?;
+    let before = &window.months[0];
+    let evidence = budget::Evidence::new(&window.snapshot, today);
+    let work = prepare(
+        &evidence,
+        &before.rows,
+        &conf.budget,
+        month,
+        window.end,
+        &window.history,
+    )?;
+    Ok(json!({"date":today,"snapshot":token,"inspection_only":true,
+        "months":[{"month":month,"rows":before.rows,
+        "saved_conflicts":describe_conflicts(&window,&evidence,&work.conflicts)}]}))
+}
+
 /// No credentials, account IDs, bank references or raw formula expressions.
 pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value> {
     let window = Window::load(conf, store, today, None)?;
+    let opening = window
+        .book
+        .opening(window.months.first().context("no review month")?.month)?;
+    let evidence = budget::Evidence::new(&window.snapshot, today);
     let accounts = &window.snapshot.accounts;
     let mut months = vec![];
     for before in &window.months {
         let start = before.month;
         let end = last_day(start)?;
         let work = prepare(
-            &window.snapshot,
+            &evidence,
             &before.rows,
             &conf.budget,
             start,
             end,
             &window.history,
         )?;
-        let plan = window.suggest(before)?;
+        let plan = window.suggest(before, &evidence)?;
         let mut entries = Vec::new();
         for (index, e) in work.entries.iter().enumerate() {
             let (source, account) = accounts
@@ -173,32 +254,7 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
                 "needs_review": bill.needs_review
             }));
         }
-        let conflicts = work
-            .conflicts
-            .iter()
-            .map(|conflict| {
-                let link = &window.history.links[conflict.link];
-                let evidence = link
-                    .entries
-                    .iter()
-                    .map(|prior| {
-                        let current = window
-                            .snapshot
-                            .entries
-                            .iter()
-                            .find(|e| e.account == prior.account && e.id == prior.id);
-                        json!({
-                            "source": accounts.iter().position(|a| a.id == prior.account),
-                            "saved_date": prior.date, "saved_amount": prior.amount,
-                            "current": current.map(|e| json!({"date":e.date,"amount":e.amount,
-                                "pending":e.pending,"description":e.description}))
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                json!({"reason":conflict.reason, "previous_row":link.row,
-                "candidate_rows":conflict.candidates, "evidence":evidence})
-            })
-            .collect::<Vec<_>>();
+        let conflicts = describe_conflicts(&window, &evidence, &work.conflicts);
         let mut reserved = work.used.into_iter().collect::<Vec<_>>();
         reserved.sort_unstable();
         let suggestions = plan
@@ -235,7 +291,7 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
             }));
         }
     }
-    let difference = window.difference()?;
+    let difference = window.difference(&opening)?;
     Ok(json!({
         "version": 1,
         "date": today,
@@ -258,18 +314,25 @@ pub fn reopen(
     conflict: usize,
     apply: bool,
 ) -> Result<Value> {
-    let window = Window::load(conf, store, today, None)?;
-    ensure!(
-        window.fingerprint(&window.difference()?)? == snapshot,
-        "stale proposal, request a new review"
-    );
+    let (window, opening, expected) = if snapshot.starts_with("month-") {
+        inspection(conf, store, today, month)?
+    } else {
+        let window = Window::load(conf, store, today, None)?;
+        let opening = window
+            .book
+            .opening(window.months.first().context("no review month")?.month)?;
+        let expected = window.fingerprint(&window.difference(&opening)?)?;
+        (window, opening, expected)
+    };
+    ensure!(expected == snapshot, "stale proposal, request a new review");
+    let evidence = budget::Evidence::new(&window.snapshot, today);
     let before = window
         .months
         .iter()
         .find(|m| m.month == month)
         .context("unknown review month")?;
     let work = prepare(
-        &window.snapshot,
+        &evidence,
         &before.rows,
         &conf.budget,
         month,
@@ -283,6 +346,7 @@ pub fn reopen(
     let link = &window.history.links[selected.link];
     if apply {
         window.book.verify_unchanged(before)?;
+        window.book.verify_opening(Some(&opening))?;
         store.reopen(selected.link, link, &window.snapshot, today)?;
     }
     Ok(
@@ -308,7 +372,11 @@ pub fn execute(
         )
     })?;
     let window = Window::load(conf, store, today, None)?;
-    let mut difference = window.difference()?;
+    let opening = window
+        .book
+        .opening(window.months.first().context("no review month")?.month)?;
+    let evidence = budget::Evidence::new(&window.snapshot, today);
+    let mut difference = window.difference(&opening)?;
     let fingerprint = match &response {
         Response::Approve { snapshot, .. } | Response::Defer { snapshot, .. } => snapshot,
     };
@@ -343,7 +411,7 @@ pub fn execute(
         );
         let end = last_day(start)?;
         let work = prepare(
-            &window.snapshot,
+            &evidence,
             &before.rows,
             &conf.budget,
             start,
@@ -373,7 +441,7 @@ pub fn execute(
                     .insert((e.account.clone(), e.id.clone()), e.clone());
             }
             let replay = budget::plan(
-                &window.snapshot,
+                &evidence,
                 &plan.rows,
                 &conf.budget,
                 start,
@@ -427,7 +495,7 @@ pub fn execute(
     }
     Ok(Outcome::Reviewed {
         difference,
-        report: window.finish(store, plans, apply)?,
+        report: window.finish(store, plans, apply, Some(&opening))?,
         changes,
     })
 }

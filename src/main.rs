@@ -66,7 +66,16 @@ enum Action {
         notify: bool,
     },
     /// Emit private evidence and suggested changes for an agent to review
-    Propose,
+    Propose {
+        /// Inspect conflicts for a single month outside the daily review window
+        #[arg(long)]
+        month: Option<NaiveDate>,
+    },
+    /// Inspect or finish an interrupted sheet batch without resending it
+    Recover {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Reopen a conflicting saved match for fresh review without editing the workbook
     ReopenMatch {
         #[arg(long)]
@@ -132,8 +141,9 @@ impl Action {
         matches!(
             self,
             Self::Sync { .. }
-                | Self::Propose
+                | Self::Propose { .. }
                 | Self::ReopenMatch { .. }
+                | Self::Recover { .. }
                 | Self::Execute { .. }
                 | Self::Reconcile { .. }
                 | Self::Daily { .. }
@@ -164,14 +174,36 @@ fn open_store(conf: &Settings, create: bool) -> Result<Store> {
     Store::open(&conf.database)
 }
 
+fn read_decisions(decisions: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let reader: Box<dyn Read> = if decisions.as_os_str() == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(decisions).context("cannot open agent decisions")?)
+    };
+    const LIMIT: u64 = 1024 * 1024;
+    let mut input = vec![];
+    reader
+        .take(LIMIT + 1)
+        .read_to_end(&mut input)
+        .context("cannot read agent decisions")?;
+    ensure!(input.len() as u64 <= LIMIT, "agent response exceeds 1 MiB");
+    Ok(input)
+}
+
 fn run(cli: &Cli) -> Result<Outcome> {
+    // a slow or stalled producer must not hold up the scheduled import
+    let input = match &cli.command {
+        Action::Execute { decisions, .. } => read_decisions(decisions)?,
+        _ => vec![],
+    };
     let conf = Settings::load(&cli.config)?;
-    let today = Local::now().date_naive();
     let _lock = cli
         .command
         .exclusive()
         .then(|| JobLock::acquire(&conf.database))
         .transpose()?;
+    let today = Local::now().date_naive();
     match &cli.command {
         Action::Authorize {
             bank,
@@ -197,6 +229,9 @@ fn run(cli: &Cli) -> Result<Outcome> {
                 !*apply || !conf.require_agent,
                 "direct writes disabled in agent mode"
             );
+            if *apply && conf.database.is_file() {
+                open_store(&conf, false)?.require_settled()?;
+            }
             let item = Row {
                 date: *date,
                 amount: *amount,
@@ -231,12 +266,19 @@ fn run(cli: &Cli) -> Result<Outcome> {
             }
             Ok(outcome)
         }
-        Action::Propose => {
+        Action::Propose { month } => {
             ensure!(
                 cli.json,
                 "use finance propose --json and protect its output"
             );
-            Outcome::of(agent::propose(&conf, &open_store(&conf, false)?, today)?)
+            let store = open_store(&conf, false)?;
+            Outcome::of(match month {
+                Some(date) => agent::inspect(&conf, &store, today, *date)?,
+                None => agent::propose(&conf, &store, today)?,
+            })
+        }
+        Action::Recover { apply } => {
+            Outcome::of(app::recover(&conf, &mut open_store(&conf, false)?, *apply)?)
         }
         Action::ReopenMatch {
             snapshot,
@@ -252,12 +294,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
             *conflict,
             *apply,
         )?),
-        Action::Execute {
-            decisions,
-            apply,
-            notify,
-        } => {
-            use std::io::Read;
+        Action::Execute { apply, notify, .. } => {
             let telegram = if *notify {
                 Some(
                     conf.telegram_file
@@ -267,18 +304,6 @@ fn run(cli: &Cli) -> Result<Outcome> {
             } else {
                 None
             };
-            let reader: Box<dyn Read> = if decisions.as_os_str() == "-" {
-                Box::new(std::io::stdin().lock())
-            } else {
-                Box::new(std::fs::File::open(decisions).context("cannot open agent decisions")?)
-            };
-            const LIMIT: u64 = 1024 * 1024;
-            let mut input = vec![];
-            reader
-                .take(LIMIT + 1)
-                .read_to_end(&mut input)
-                .context("cannot read agent decisions")?;
-            ensure!(input.len() as u64 <= LIMIT, "agent response exceeds 1 MiB");
             let result =
                 agent::execute(&conf, &mut open_store(&conf, false)?, today, &input, *apply)?;
             match result {

@@ -25,7 +25,8 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 | `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
 | `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
 | `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
-| `propose --json` | Private evidence and suggestions for an agent | yes | no |
+| `propose [--month DATE] --json` | Private evidence and suggestions, or inspect a single month's saved conflicts | yes | no |
+| `recover [--apply]` | Check an interrupted batch against the workbook | no | local history with `--apply` |
 | `reopen-match --snapshot HASH --month DATE --conflict INDEX [--apply]` | Return one conflicting match to review | yes | local history with `--apply` |
 | `execute --decisions FILE [--apply] [--notify]` | Check an agent reply against a fresh snapshot | yes | sheet and matches with `--apply`, Telegram with `--notify` |
 | `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet and local matches with `--apply`, Telegram with `--notify` |
@@ -34,7 +35,7 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 
 Add `--json` for machine-readable output. The sync date uses the machine's local time. If midnight passes after a sync, run `sync` again before using `reconcile`, `daily` or `forecast`.
 
-The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily`, `propose`, `execute` and `forecast` take an exclusive lock on `<database>.lock`, including during previews.
+The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`, including during previews. The executor reads the bounded reply before taking the lock.
 
 ## Agent review
 
@@ -178,8 +179,18 @@ Finance expects Portuguese month tabs like `Mar√ßo 2026`, headers `Data, Descri√
 
 When Enable Banking omits the bank reference on a booked transaction with remittance details, Finance creates a provisional ID from the account, booking date, signed amount and description. Each refresh rebuilds provisional records within its date range. Duplicate IDs stop the import. Check provisional matches before writing.
 
-Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
+Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. If a refresh omits a stable bank booking within its date range, Finance keeps the cached transaction but stops using it as current evidence. Affected saved matches require review until the booking returns or the operator resolves the conflict.
+
+Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. For interrupted reconciliation writes, [inspect the pending batch](docs/agent.md#recover-an-interrupted-batch) before retrying.
 
 You can rename an ordinary matched row when its date, signed amount, currency and confirmed status still identify it uniquely. Keep reserved labels intact. Inspect `saved_conflicts` in a fresh private proposal for changed bank evidence or missing or ambiguous rows. These conflicts block daily writes and forecasts. Follow the [recovery procedure](docs/agent.md#reopen-a-conflicting-match) if the original evidence needs correction.
 
-Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database whose schema version is newer than the build supports. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.
+## Upgrading a shared database
+
+Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Even a preview can migrate the database. Older builds refuse newer schemas.
+
+1. Pause both jobs and finish any pending batch. Take a private backup through the SQLite online backup API. Check its integrity and record the current build.
+2. Upgrade the importer, reviewer and interactive CLI together. Verify the migration on a copy first. Check `status --json` and run a preview before resuming the schedule.
+3. If rollback is necessary, pause both jobs again. Restore the matching build and backup together only if no intervening work would be lost. Otherwise preserve the current database, reconcile later sheet edits and saved decisions, and repair forward. Restoring SQLite cannot undo sheet edits.
+
+The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.

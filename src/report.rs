@@ -223,12 +223,13 @@ pub fn daily(
         "agent decisions required, use finance execute"
     );
     let window = Window::load(conf, store, today, options.until)?;
+    let evidence = budget::Evidence::new(&window.snapshot, today);
     let plans = window
         .months
         .iter()
-        .map(|before| window.suggest(before))
+        .map(|before| window.suggest(before, &evidence))
         .collect::<Result<Vec<_>>>()?;
-    window.finish(store, plans, options.apply)
+    window.finish(store, plans, options.apply, None)
 }
 
 /// One consistent read of all inputs to either the planner or an agent review.
@@ -261,7 +262,7 @@ impl<'a> Window<'a> {
             (0..=3660).contains(&(end - today).num_days()),
             "invalid budget end date"
         );
-        let snapshot = store.read()?;
+        let snapshot = store.review_snapshot()?;
         let history = store.history()?;
         let first = first_month(today, &tabs);
         let cash = earlier_cash(conf, &book, today, first)?;
@@ -285,9 +286,9 @@ impl<'a> Window<'a> {
         })
     }
 
-    fn suggest(&self, before: &Month) -> Result<Plan> {
+    fn suggest(&self, before: &Month, evidence: &budget::Evidence<'_>) -> Result<Plan> {
         budget::plan(
-            &self.snapshot,
+            evidence,
             &before.rows,
             &self.conf.budget,
             before.month,
@@ -296,7 +297,13 @@ impl<'a> Window<'a> {
         )
     }
 
-    fn finish(self, store: &mut Store, plans: Vec<Plan>, apply: bool) -> Result<Daily> {
+    fn finish(
+        self,
+        store: &mut Store,
+        plans: Vec<Plan>,
+        apply: bool,
+        opening: Option<&sheets::Opening>,
+    ) -> Result<Daily> {
         let Self {
             conf,
             book,
@@ -310,8 +317,9 @@ impl<'a> Window<'a> {
         ensure!(months.len() == plans.len(), "missing monthly plan");
         let months: Vec<_> = months.into_iter().zip(plans).collect();
         let mut review = BTreeSet::new();
+        let mut batches = Vec::new();
         for (before, plan) in &months {
-            sheets::validate(before, &plan.rows)?;
+            batches.push(sheets::Batch::new(before, plan)?);
             review.extend(plan.review.iter().cloned());
             planned.extend(plan.rows.iter().cloned());
         }
@@ -369,14 +377,8 @@ impl<'a> Window<'a> {
                     .filter_map(|rule| financing_note(rule, today)),
             );
             if apply {
-                for (before, plan) in &months {
-                    if !plan.links.is_empty() && before.rows == plan.rows {
-                        // saving a manual match also requires a fresh sheet read
-                        book.verify_unchanged(before)?;
-                    } else {
-                        book.apply(before, &plan.rows)?;
-                    }
-                    store.record(plan)?;
+                for batch in &batches {
+                    crate::app::commit(store, &book, batch, opening)?;
                 }
                 report.applied = true;
             }
