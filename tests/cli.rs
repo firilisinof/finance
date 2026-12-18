@@ -74,6 +74,10 @@ fn sync_and_query_from_another_directory() {
     assert_eq!(s.json(&["bills", "--open"]), json!([]));
     assert_eq!(s.json(&["status"])["ready"], true);
     assert_eq!(s.json(&["connections"])[0]["source"], "fixture");
+    let future = s.run(&["sync", "--since", "9999-12-31"]);
+    assert!(!future.status.success());
+    assert!(String::from_utf8_lossy(&future.stderr).contains("in the future"));
+    assert_eq!(s.json(&["status"])["ready"], true);
 }
 #[test]
 fn failed_refresh_keeps_data_but_blocks_writes() {
@@ -244,7 +248,7 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         .unwrap()
         .push(json!([null, null, null, null, null, null, "=A1", "=A1"]));
     fs::write(dir.join("before"), before.to_string()).unwrap();
-    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"N26","balance":30000,"currency":"EUR","expected_balance":true},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[{"id":"provisional:sample","account":"demo","pending":false,"date":now,"description":"Book","amount":-314}],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
+    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"N26","balance":30000,"currency":"EUR","expected_balance":true},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[{"id":"provisional:sample","account":"demo","pending":false,"date":now,"description":"Book","amount":-315}],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
     fs::write(dir.join("example.json"), data.to_string()).unwrap();
     let config = dir.join("finance.toml");
     let full = format!(
@@ -273,6 +277,52 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         23000
     );
     assert!(!dir.join("batch").exists());
+
+    // a failed delivery still prints the completed report, with a distinct status
+    fs::write(
+        dir.join("telegram.json"),
+        r#"{"bot_token":"not-a-token","chat_id":"1"}"#,
+    )
+    .unwrap();
+    let config = dir.join("finance.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("telegram_file='telegram.json'\n{text}")).unwrap();
+    let o = s.run(&["daily", "--notify"]);
+    assert_eq!(o.status.code(), Some(3));
+    let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(printed["summary"].as_str().unwrap().starts_with("Finance "));
+    assert_eq!(printed["applied"], false);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Telegram"));
+
+    // a delivery failure after the batch must leave a record of the write
+    let serial = (now - "1899-12-30".parse::<chrono::NaiveDate>().unwrap()).num_days();
+    let mut after = before;
+    after["values"][3] = json!([
+        serial,
+        "Book",
+        "Despesa",
+        "Confirmado",
+        3.15,
+        "EUR",
+        "=A1",
+        "=A1"
+    ]);
+    after["values"][4] = json!([
+        serial, "Fatura", "Despesa", "Estimado", 70, "EUR", "=A1", "=A1"
+    ]);
+    fs::write(dir.join("after"), after.to_string()).unwrap();
+    let o = s.run(&["daily", "--apply", "--notify"]);
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(printed["applied"], true);
+    assert_eq!(printed["added"], 2);
+    assert!(dir.join("batch").exists());
+    assert_eq!(s.json(&["daily"])["added"], 0);
 }
 
 #[test]
