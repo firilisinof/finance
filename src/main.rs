@@ -67,6 +67,18 @@ enum Action {
     },
     /// Emit private evidence and suggested changes for an agent to review
     Propose,
+    /// Reopen a conflicting saved match for fresh review without editing the workbook
+    ReopenMatch {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        month: NaiveDate,
+        /// Zero-based index in this month's saved_conflicts array
+        #[arg(long)]
+        conflict: usize,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Validate one complete agent reply, previewing unless --apply is given
     Execute {
         /// JSON file, or - for standard input
@@ -121,6 +133,7 @@ impl Action {
             self,
             Self::Sync { .. }
                 | Self::Propose
+                | Self::ReopenMatch { .. }
                 | Self::Execute { .. }
                 | Self::Reconcile { .. }
                 | Self::Daily { .. }
@@ -225,6 +238,20 @@ fn run(cli: &Cli) -> Result<Outcome> {
             );
             Outcome::of(agent::propose(&conf, &open_store(&conf, false)?, today)?)
         }
+        Action::ReopenMatch {
+            snapshot,
+            month,
+            conflict,
+            apply,
+        } => Outcome::of(agent::reopen(
+            &conf,
+            &mut open_store(&conf, false)?,
+            today,
+            snapshot,
+            *month,
+            *conflict,
+            *apply,
+        )?),
         Action::Execute {
             decisions,
             apply,

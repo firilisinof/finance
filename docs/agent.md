@@ -107,3 +107,15 @@ The private execution result includes proposed rows under `changes` and the proj
 Saved matches survive row reordering and bank description changes. Finance looks for the original row first. For an ordinary row it also accepts a unique description change with the same date, signed amount, currency and confirmed status. It preserves the new wording. A change between proposal and execution still invalidates the snapshot.
 
 When `saved_conflicts` is nonempty, defer and ask the operator to compare the saved bank evidence and `previous_row` with the current `candidate_rows` indexes. A missing row has no candidate if nothing resembles it. Finance keeps the bank entries claimed and withholds writes and forecasts even if the agent approves. Restore an accidentally removed row or correct the underlying evidence, then request a fresh proposal. An approval cannot discard a saved link.
+
+### Reopen a conflicting match
+
+If a correction makes the old link obsolete, inspect a fresh proposal. Copy its snapshot digest, the month's first day and the zero-based index in that month's `saved_conflicts`. The operator can preview the result with this command.
+
+```sh
+finance reopen-match --snapshot "$snapshot" --month 2028-04-01 --conflict 0 --json
+```
+
+Repeat with `--apply` to archive that link in SQLite. The operator must correct any affected sheet rows separately. Finance preserves the original evidence and keeps previously posted entries protected against a second posting. Reopened transfers return both sides to review. A stale digest or a link without a current conflict cannot be reopened.
+
+Request a fresh proposal and check the new match before applying. A corrected statement still needs a matching debit. Use the [reviewed rules](../README.md#reviewed-transactions) for financing or adjacent months. The runner and the agent's decision format cannot reopen a match.

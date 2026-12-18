@@ -21,6 +21,7 @@ use std::{
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
+    include_str!("../migrations/003.sql"),
 ];
 
 pub struct Store(Connection);
@@ -239,8 +240,56 @@ impl Store {
                 .into_iter()
                 .map(|e| ((e.account.clone(), e.id.clone()), e))
                 .collect(),
-            links: many(&self.0, "SELECT body FROM agent_link ORDER BY id")?,
+            links: many(
+                &self.0,
+                "SELECT body FROM agent_link WHERE reopened_on IS NULL ORDER BY id",
+            )?,
         })
+    }
+
+    /// Archive one conflicting link in the same order used by history().
+    pub(crate) fn reopen(
+        &mut self,
+        index: usize,
+        link: &Link,
+        snapshot: &Snapshot,
+        today: NaiveDate,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, body): (i64, String) = tx.query_row(
+            "SELECT id,body FROM agent_link WHERE reopened_on IS NULL ORDER BY id LIMIT 1 OFFSET ?1",
+            [index], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        ensure!(
+            serde_json::from_str::<Link>(&body)? == *link,
+            "saved match changed, request a new proposal"
+        );
+        tx.execute(
+            "UPDATE agent_link SET reopened_on=?1 WHERE id=?2",
+            params![today.to_string(), id],
+        )?;
+        for old in &link.entries {
+            if link.row.is_none() {
+                // internal transfers never created ledger rows
+                tx.execute(
+                    "DELETE FROM applied WHERE account=?1 AND id=?2",
+                    params![old.account, old.id],
+                )?;
+            } else if let Some(current) = snapshot
+                .entries
+                .iter()
+                .find(|e| e.account == old.account && e.id == old.id)
+            {
+                // retain the duplicate guard while allowing a corrected amount or date to be matched
+                tx.execute(
+                    "INSERT OR REPLACE INTO applied VALUES (?1,?2,?3)",
+                    params![old.account, old.id, serde_json::to_string(current)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub(crate) fn record(&mut self, plan: &Plan) -> Result<()> {
         let tx = self.0.transaction()?;

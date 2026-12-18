@@ -72,7 +72,7 @@ Tests use closures for Enable Banking and Telegram, the `Api` trait for Pluggy a
 
 `PRAGMA user_version` tracks completed migrations. Add new SQL files to `MIGRATIONS` in order. Each migration and version increase share a transaction. The first migration also handles unversioned databases.
 
-The `account`, `movement`, `bill` and `applied` tables store records as JSON in `body` alongside columns for keys and pruning. Schema version 2 adds `agent_link` for verified groups. The other two tables store refresh state directly.
+The `account`, `movement`, `bill` and `applied` tables store records as JSON in `body` alongside columns for keys and pruning. Schema version 2 adds `agent_link` for verified groups. Version 3 keeps reopened links for audit with a `reopened_on` date. Only active links participate in planning. The other two tables store refresh state directly.
 
 | Table | Contents |
 |---|---|

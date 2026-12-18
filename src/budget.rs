@@ -387,7 +387,31 @@ fn finish(
             .map(|(i, _)| i)
             .collect();
         let value = bill.amount.checked_neg().context("invalid bill amount")?;
+        if bill.closed
+            && value < 0
+            && !p.paid.contains(&bill_index)
+            && s.entries.iter().any(|e| {
+                !e.pending
+                    && e.amount == value
+                    && !(from..=until).contains(&e.date)
+                    && (e.date - bill.due).num_days().abs() <= 7
+                    && !b.exclude_accounts.contains(&e.account)
+                    && !b
+                        .reviewed
+                        .iter()
+                        .any(|rule| rule.unrelated(e, bill, &a.currency))
+                    && s.accounts.iter().any(|bank| {
+                        bank.id == e.account
+                            && bank.kind == Kind::Bank
+                            && bank.currency == a.currency
+                    })
+            })
+        {
+            p.review.push(Review::bill(Reason::CrossMonthPayment, bill));
+            continue;
+        }
         match indices.as_slice() {
+            [] if p.paid.contains(&bill_index) => {}
             [i] if !p.rows[*i].estimated => {
                 if p.rows[*i].amount != value {
                     p.review.push(Review::bill(Reason::PaidAmountDiffers, bill));

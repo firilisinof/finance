@@ -774,3 +774,67 @@ fn card_payments_require_an_explicit_decision_and_survive_a_refresh() {
     );
     assert_eq!(s.json(&["daily"])["forecasts"], json!([]));
 }
+
+#[cfg(unix)]
+#[test]
+fn only_an_operator_can_reopen_a_current_conflict_for_a_fresh_match() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let before = dir.join("before");
+    let path = dir.join("decision.json");
+    let apply = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let prepare = |packet: &Value, choice: Value| {
+        fs::write(
+            &path,
+            json!({"snapshot":packet["snapshot"],"action":"approve",
+            "months":[{"month":packet["months"][0]["month"],"decisions":[choice]}]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    fs::copy(dir.join("after"), &before).unwrap();
+    let initial = s.json(&["propose"]);
+    let link = json!({"action":"match","entries":[0],"row":0});
+    prepare(&initial, link.clone());
+    assert_eq!(s.json(&apply)["applied"], true);
+    let fixture = dir.join("example.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
+    data["entries"][0]["amount"] = json!(-413);
+    data["accounts"][0]["balance"] = json!(29999);
+    fs::write(&fixture, data.to_string()).unwrap();
+    s.json(&["sync"]);
+    let mut sheet: Value = serde_json::from_slice(&fs::read(&before).unwrap()).unwrap();
+    sheet["values"][3][4] = json!(4.13);
+    fs::write(&before, sheet.to_string()).unwrap();
+    let conflict = s.json(&["propose"]);
+    let month = &conflict["months"][0];
+    assert_eq!(
+        month["saved_conflicts"][0]["reason"],
+        "saved_source_conflict"
+    );
+    let mut reopen = [
+        "reopen-match",
+        "--month",
+        month["month"].as_str().unwrap(),
+        "--conflict",
+        "0",
+        "--snapshot",
+        initial["snapshot"].as_str().unwrap(),
+        "--apply",
+    ];
+    assert!(!s.run(&reopen).status.success());
+    reopen[6] = conflict["snapshot"].as_str().unwrap();
+    assert_eq!(s.json(&reopen[..7])["applied"], false);
+    assert_eq!(s.json(&["propose"]), conflict);
+    assert_eq!(s.json(&reopen)["applied"], true);
+    assert!(!s.run(&reopen).status.success());
+    let fresh = s.json(&["propose"]);
+    assert_eq!(fresh["months"][0]["saved_conflicts"], json!([]));
+    assert_eq!(fresh["months"][0]["entries"][0]["previously_applied"], true);
+    prepare(&fresh, json!({"action":"post","entry":0}));
+    assert!(!s.run(&apply).status.success());
+    prepare(&fresh, link);
+    assert_eq!(s.json(&apply)["applied"], true);
+    assert_eq!(s.json(&["propose"])["months"][0]["entries"], json!([]));
+    assert!(!dir.join("batch").exists());
+}

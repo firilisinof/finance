@@ -408,3 +408,91 @@ fn payment_uses_the_statement_index_independently_of_the_row_position() -> Resul
     assert_eq!(paid.rows, rows);
     Ok(())
 }
+
+#[test]
+fn same_label_with_different_amount_does_not_hide_a_unique_rename() -> Result<()> {
+    let s = example();
+    let mut p = decide(&s, &ledger(), choices())?;
+    let mut history = History::new();
+    history.links = p.links;
+    p.rows.push(Row {
+        amount: 911,
+        ..p.rows[2].clone()
+    });
+    p.rows[2].description = "Cafe".into();
+    let replay = prepare(&s, &p.rows, &Budget::default(), day(1), day(30), &history)?;
+    assert!(replay.conflicts.is_empty());
+    assert!(replay.used.contains(&2));
+    Ok(())
+}
+
+#[test]
+fn nearby_debit_in_another_month_blocks_a_possible_double_charge() -> Result<()> {
+    let (mut s, b) = card_example();
+    s.bills[0].closed = true;
+    s.bills[0].due = day(30);
+    s.entries[0].amount = -12000;
+    s.entries[0].date = day(30).succ_opt().unwrap();
+    let p = super::super::plan(&s, &[], &b, day(1), day(30), &History::new())?;
+    assert_eq!(p.review[0].reason, Reason::CrossMonthPayment);
+    let config = r#"
+        [card_labels]
+        card="Card payment"
+        [[reviewed]]
+        date="2028-05-01"
+        currency="EUR"
+        amount=12000
+        action.adjacent_debit.debit={account="checking",id="test-0"}
+        action.adjacent_debit.card="card"
+        action.adjacent_debit.due="2028-04-30"
+    "#;
+    let unrelated: Budget = toml::from_str(&format!(
+        "{config}action.adjacent_debit.resolution='unrelated'"
+    ))?;
+    let p = super::super::plan(&s, &[], &unrelated, day(1), day(30), &History::new())?;
+    assert!(p.review.is_empty());
+    assert_eq!(p.rows[0].amount, -12000);
+    assert!(p.rows[0].estimated);
+    let paid: Budget = toml::from_str(&format!(
+        "{config}action.adjacent_debit.resolution.payment='April card debit'"
+    ))?;
+    let due = |s: &Snapshot, rows: &[Row]| {
+        super::super::plan(s, rows, &paid, day(1), day(30), &History::new())
+    };
+    let resolved = due(&s, &[])?;
+    assert!(resolved.review.is_empty() && resolved.rows.is_empty());
+    assert!(!due(&s, &p.rows)?.review.is_empty());
+    let may = s.entries[0].date;
+    let booked = |rows: &[Row]| super::super::plan(&s, rows, &paid, may, may, &History::new());
+    assert!(!booked(&[])?.review.is_empty());
+    let manual = Row {
+        description: "April card debit".into(),
+        date: may,
+        ..row(1, -12000, false)
+    };
+    let posted = booked(&[manual])?;
+    assert!(posted.review.is_empty());
+    assert_eq!(posted.matched, s.entries);
+    s.entries[0].amount -= 1;
+    assert!(!due(&s, &[])?.review.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_existing_confirmed_payment_cannot_be_linked_ahead_of_today() {
+    let rows = [row(10, -12000, false)];
+    for choice in [
+        Decision::Match {
+            entries: vec![0],
+            row: 0,
+        },
+        Decision::PayBill {
+            entry: 0,
+            bill: 0,
+            row: Some(0),
+        },
+    ] {
+        assert!(choice.check_date(&rows, day(5)).is_err());
+        assert!(choice.check_date(&rows, day(10)).is_ok());
+    }
+}

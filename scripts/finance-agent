@@ -47,7 +47,8 @@ seven days of the due date. Skip paid and financed bills. Select the unique row
 with the configured bill label. Omit row only when no such row exists. Never
 confirm a formula. Never use generic actions for a card label or reviewed rule.
 Leave open statements as estimates. Defer uncertain or partial payments.
-Row indexes are zero-based in rows. Never reuse rows or select reserved rows.
+Defer cross_month_payment warnings for operator review. Never match a future
+confirmed row. Row indexes are zero-based in rows. Never reuse or select reserved rows.
 difference_before is the confirmed sheet balance minus bank balances and cash
 in each currency. Add the signed amounts of new posts and confirmations through
 today, including configured_additions and pay_bill debits unless the selected

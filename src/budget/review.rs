@@ -19,6 +19,8 @@ pub enum Reason {
     ReservedLabel,
     /// A confirmed card row lacks a verified debit for this closed statement.
     UnverifiedPayment,
+    /// A matching debit in another month could already cover this bill.
+    CrossMonthPayment,
     /// A saved bank reference changed, disappeared or now overlaps a rule.
     SavedSourceConflict,
     /// A saved target is missing, ambiguous or has changed financial meaning.
@@ -66,6 +68,7 @@ impl Reason {
             Self::CashLabel => "bank movement uses the cash label",
             Self::ReservedLabel => "reserved label needs an explicit payment or reviewed rule",
             Self::UnverifiedPayment => "card payment needs a verified debit and closed statement",
+            Self::CrossMonthPayment => "check a possible payment in the adjacent month",
             Self::SavedSourceConflict => "check the bank evidence for a saved match",
             Self::SavedRowConflict => "check the sheet row for a saved match",
             Self::SavedPaymentConflict => "check the statement for a saved payment",

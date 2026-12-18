@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 /// Keep the original evidence and target, independent of sheet row order.
 /// A transfer has no target row.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Link {
     pub(crate) entries: Vec<Entry>,
     pub(crate) row: Option<Row>,
@@ -19,7 +19,7 @@ pub(crate) struct Link {
     statement: Option<Statement>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Statement {
     card: String,
     due: NaiveDate,
@@ -126,6 +126,21 @@ pub(crate) enum Decision {
     },
 }
 
+impl Decision {
+    /// Future confirmed rows do not contribute to today's balance check.
+    pub(crate) fn check_date(&self, rows: &[Row], today: NaiveDate) -> Result<()> {
+        if let Self::Match { row, .. } | Self::PayBill { row: Some(row), .. } = self
+            && let Some(target) = rows.get(*row)
+        {
+            ensure!(
+                target.estimated || target.date <= today,
+                "cannot match a future confirmed row {row}"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Work<'a> {
     pub plan: Plan,
     pub used: HashSet<usize>,
@@ -152,6 +167,18 @@ pub(crate) fn prepare<'a>(
     let (mut claimed, financed) = reviewed::resolve(s, b, from, until, &mut plan, &mut used);
     let mut conflicts = Vec::new();
     let window = from..=until;
+    // exact targets have priority regardless of the order links were saved
+    let exact: HashSet<_> = old
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            history
+                .links
+                .iter()
+                .any(|link| link.row.as_ref() == Some(row))
+        })
+        .map(|(i, _)| i)
+        .collect();
     for (index, link) in history.links.iter().enumerate() {
         let current = |prior: &Entry| {
             s.entries
@@ -184,9 +211,13 @@ pub(crate) fn prepare<'a>(
         }
         let candidates = link.candidates(old);
         if link.row.is_some() {
-            if let [i] = candidates.as_slice()
-                && link.accepts(b, &old[*i])
-                && used.insert(*i)
+            let mut eligible = candidates.iter().copied().filter(|&i| {
+                link.accepts(b, &old[i])
+                    && (!exact.contains(&i) || link.row.as_ref() == Some(&old[i]))
+            });
+            if let Some(i) = eligible.next()
+                && eligible.next().is_none()
+                && used.insert(i)
             {
                 if let Some(statement) = &link.statement {
                     if let Some((id, bill)) = s
@@ -194,7 +225,7 @@ pub(crate) fn prepare<'a>(
                         .iter()
                         .enumerate()
                         .find(|(_, v)| statement.matches(v))
-                        && payment_label(s, b, bill, first) == Some(&old[*i].description)
+                        && payment_label(s, b, bill, first) == Some(&old[i].description)
                         && !financed.contains(&id)
                         && reason.is_none()
                         && plan.paid.insert(id)

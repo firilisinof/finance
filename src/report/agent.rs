@@ -247,6 +247,50 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
     }))
 }
 
+/// An operator can retire a specific conflicting link. The agent response
+/// format deliberately cannot express this operation.
+pub fn reopen(
+    conf: &Settings,
+    store: &mut Store,
+    today: NaiveDate,
+    snapshot: &str,
+    month: NaiveDate,
+    conflict: usize,
+    apply: bool,
+) -> Result<Value> {
+    let window = Window::load(conf, store, today, None)?;
+    ensure!(
+        window.fingerprint(&window.difference()?)? == snapshot,
+        "stale proposal, request a new review"
+    );
+    let before = window
+        .months
+        .iter()
+        .find(|m| m.month == month)
+        .context("unknown review month")?;
+    let work = prepare(
+        &window.snapshot,
+        &before.rows,
+        &conf.budget,
+        month,
+        last_day(month)?,
+        &window.history,
+    )?;
+    let selected = work
+        .conflicts
+        .get(conflict)
+        .context("unknown saved conflict")?;
+    let link = &window.history.links[selected.link];
+    if apply {
+        window.book.verify_unchanged(before)?;
+        store.reopen(selected.link, link, &window.snapshot, today)?;
+    }
+    Ok(
+        json!({"applied":apply,"month":month,"conflict":conflict,"reason":selected.reason,
+        "linked_entries":link.entries.len(),"sheet_changes":0}),
+    )
+}
+
 /// Reconstruct all months before allowing the first write. Treat invalid JSON as
 /// untrusted input and keep arbitrary response text out of diagnostics.
 pub fn execute(
@@ -306,6 +350,9 @@ pub fn execute(
             end,
             &window.history,
         )?;
+        for decision in &choice.decisions {
+            decision.check_date(&before.rows, today)?;
+        }
         let plan = work.decide(
             &window.snapshot,
             &conf.budget,
@@ -315,6 +362,10 @@ pub fn execute(
             choice.decisions,
         )?;
         if plan.review.is_empty() {
+            ensure!(
+                plan.matched.iter().all(|e| e.date <= today),
+                "cannot approve a future bank movement"
+            );
             replay_history.links.extend(plan.links.iter().cloned());
             for e in &plan.matched {
                 replay_history

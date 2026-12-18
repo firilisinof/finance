@@ -26,6 +26,7 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 | `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
 | `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
 | `propose --json` | Private evidence and suggestions for an agent | yes | no |
+| `reopen-match --snapshot HASH --month DATE --conflict INDEX [--apply]` | Return one conflicting match to review | yes | local history with `--apply` |
 | `execute --decisions FILE [--apply] [--notify]` | Check an agent reply against a fresh snapshot | yes | sheet and matches with `--apply`, Telegram with `--notify` |
 | `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet and local matches with `--apply`, Telegram with `--notify` |
 | `forecast --until DATE` | Balances projected to a date | yes | no |
@@ -93,7 +94,7 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
 
-Use a distinct label for each card. A label helps the agent identify a payment. Only a verified [`pay_bill` decision](docs/agent.md) can settle a full statement. Direct reconciliation flags unlinked payments for review. Open bills stay in the forecast as estimates. Use the reviewed rule below for a financed balance.
+Use a distinct label for each card. A label helps the agent identify a payment. Use a verified [`pay_bill` decision](docs/agent.md) for a full payment in the same month. Direct reconciliation flags unlinked payments for review. Open bills stay in the forecast as estimates. Use the reviewed rules below for a financed balance or a payment in an adjacent month.
 
 ### Reviewed transactions
 
@@ -135,6 +136,21 @@ action.financed_bill.payment_label = "Fatura Example (partial)"
 
 Only that statement is skipped. Daily reports show the original financed principal while the rule is configured. Keep estimates for upcoming installments and fees until they appear on later statements.
 
+An equal debit in an adjacent month within seven days of a closed statement's due date can mean the bank balance already reflects the payment. Finance flags `cross_month_payment`. Check the statement and debit. For a full payment, keep one confirmed row in the debit month with its actual date, amount and a distinct label. Clear the corresponding estimate in the due month. Record your decision in the private configuration.
+
+```toml
+[[budget.reviewed]]
+date = "2026-04-01"
+currency = "EUR"
+amount = 3400
+action.adjacent_debit.debit = { account = "account-a", id = "debit" }
+action.adjacent_debit.card = "pluggy:bank:example-id"
+action.adjacent_debit.due = "2026-03-31"
+action.adjacent_debit.resolution.payment = "March card payment"
+```
+
+For an unrelated debit, replace the last line with `action.adjacent_debit.resolution = "unrelated"`. The bill stays estimated and the debit still needs a decision. A provisional bank reference cannot clear the warning. Check both tabs before applying. Finance checks the manual row when it loads the debit month.
+
 ### Cash recorded on the sheet
 
 To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
@@ -164,6 +180,6 @@ When Enable Banking omits the bank reference on a booked transaction with remitt
 
 Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
 
-You can rename an ordinary matched row when its date, signed amount, currency and confirmed status still identify it uniquely. Keep reserved labels intact. Inspect `saved_conflicts` in a fresh private proposal for changed bank evidence or missing or ambiguous rows. These conflicts block daily writes and forecasts.
+You can rename an ordinary matched row when its date, signed amount, currency and confirmed status still identify it uniquely. Keep reserved labels intact. Inspect `saved_conflicts` in a fresh private proposal for changed bank evidence or missing or ambiguous rows. These conflicts block daily writes and forecasts. Follow the [recovery procedure](docs/agent.md#reopen-a-conflicting-match) if the original evidence needs correction.
 
 Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database whose schema version is newer than the build supports. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.
