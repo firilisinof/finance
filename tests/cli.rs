@@ -60,6 +60,10 @@ fn sync_and_query_from_another_directory() {
     assert_eq!(s.json(&["bills", "--open"]), json!([]));
     assert_eq!(s.json(&["status"])["ready"], true);
     assert_eq!(s.json(&["connections"])[0]["source"], "fixture");
+    let future = s.run(&["sync", "--since", "9999-12-31"]);
+    assert!(!future.status.success());
+    assert!(String::from_utf8_lossy(&future.stderr).contains("in the future"));
+    assert_eq!(s.json(&["status"])["ready"], true);
 }
 #[test]
 fn failed_refresh_keeps_data_but_blocks_writes() {

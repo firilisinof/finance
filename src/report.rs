@@ -184,6 +184,7 @@ pub fn daily(
     today: NaiveDate,
     options: Options,
 ) -> Result<Daily> {
+    crate::app::require_fresh(store, today)?;
     let sheet = conf.sheets()?;
     let tabs = sheets::list_months(sheet)?;
     let end = match options.until.or(conf.planning_end) {
@@ -291,6 +292,18 @@ mod tests {
 
     fn date(text: &str) -> NaiveDate {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn daily_rejects_stale_data_before_accessing_the_sheet() -> Result<()> {
+        let conf: Settings = toml::from_str("database = ':memory:'")?;
+        let mut store = Store::open(&conf.database)?;
+        for apply in [false, true] {
+            let options = Options { apply, until: None };
+            let err = daily(&conf, &mut store, date("2026-03-01"), options).unwrap_err();
+            assert!(err.to_string().contains("data stale"), "{err}");
+        }
+        Ok(())
     }
 
     #[test]

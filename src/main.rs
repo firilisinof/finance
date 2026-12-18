@@ -189,7 +189,6 @@ fn run(cli: &Cli) -> Result<Outcome> {
                 false => None,
             };
             let mut store = open_store(&conf, false)?;
-            app::require_fresh(&store, today)?;
             let options = Options {
                 apply: *apply,
                 until: None,

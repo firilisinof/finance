@@ -206,7 +206,6 @@ pub fn forecast(
     today: NaiveDate,
     until: NaiveDate,
 ) -> Result<Vec<Outlook>> {
-    require_fresh(store, today)?;
     let preview = report::daily(
         conf,
         store,
