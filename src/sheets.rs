@@ -480,8 +480,7 @@ impl Config {
     }
 }
 
-/// An opened spreadsheet. The URL file and the month tabs are read once, so a
-/// multi-month check costs one metadata request instead of one per month.
+/// A multi-month preview shares one metadata request. Writes recheck the target.
 pub struct Workbook<'a> {
     config: &'a Config,
     book: String,
@@ -534,6 +533,16 @@ impl<'a> Workbook<'a> {
         parse(self.book.clone(), tab, month, grid, calculated.as_ref())
     }
 
+    // a replacement tab can reuse the same title and contain identical cells
+    fn recheck(&self, before: &Month) -> Result<Month> {
+        ensure!(
+            self.config.book()? == self.book
+                && self.config.tabs(&self.book)?.get(&before.month) == Some(&before.tab),
+            "workbook or monthly tab changed since reconciliation"
+        );
+        self.read(before.month)
+    }
+
     /// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
     /// operation, so re-read immediately before the batch and verify the outcome.
     pub fn apply(&self, before: &Month, after: &[Row]) -> Result<()> {
@@ -542,10 +551,8 @@ impl<'a> Workbook<'a> {
         if edits.is_empty() {
             return Ok(());
         }
-        // the tab list is cached, so confirm the tab itself before writing to its ID
         ensure!(
-            self.config.tabs(&self.book)?.get(&before.month) == Some(&before.tab)
-                && self.read(before.month)? == *before,
+            self.recheck(before)? == *before,
             "monthly tab changed since reconciliation, re-read before applying"
         );
         let batch: Vec<_> = edits.iter().map(|e| e.request(before.tab.id)).collect();
@@ -571,7 +578,7 @@ impl<'a> Workbook<'a> {
             "gog batch failed ({status}), re-read before retry"
         );
         let verified = self
-            .read(before.month)
+            .recheck(before)
             .context("could not verify batch, re-read before retry")?;
         ensure!(
             verified.rows == sorted(after) && protected_cells_match(before, &verified, &edits),

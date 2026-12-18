@@ -234,7 +234,11 @@ test "$1" = sheets
 test "$3" = synthetic
 case "$*" in *"--account person@example.invalid"*"--no-input"*"--json"*) ;; *) exit 20;; esac
 case "$2" in
-metadata) echo metadata >> calls; echo '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":25}}]}' ;;
+metadata)
+    echo metadata >> calls
+    id=25
+    if [ -f replaced ]; then id=26; fi
+    printf '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":%s}}]}\n' "$id" ;;
 get)
     if [ -f fail ]; then echo 'private detail' >&2; exit 1; fi
     case "$4" in
@@ -246,6 +250,7 @@ batch-request)
     case "$*" in *"--requests-json=@-"*"--force"*) ;; *) exit 22;; esac
     cat > batch
     if [ -f after ]; then cp after grid; fi
+    if [ -f replace-on-write ]; then touch replaced; fi
     echo '{}' ;;
 *) exit 7;;
 esac"#,
@@ -322,6 +327,43 @@ fn rechecks_before_apply_skips_retries_and_verifies_batch() {
     book.apply(&original, &after).unwrap();
     let sent: Value = serde_json::from_slice(&std::fs::read(batch).unwrap()).unwrap();
     assert_eq!(sent[0]["updateCells"]["start"]["rowIndex"], 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_write_if_the_configured_workbook_changed() {
+    let fake = FakeGog::new();
+    let book = fake.workbook();
+    let original = book.read(date()).unwrap();
+    let mut after = original.rows.clone();
+    after.push(extra());
+    std::fs::write(
+        &fake.config.url_file,
+        "https://docs.google.com/spreadsheets/d/replacement/edit",
+    )
+    .unwrap();
+    assert!(book.apply(&original, &after).is_err());
+    assert!(!fake.root.path().join("batch").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn detects_a_replaced_tab_before_and_after_a_batch_even_if_the_values_match() {
+    for (marker, written) in [("replaced", false), ("replace-on-write", true)] {
+        let fake = FakeGog::new();
+        let mut raw = grid();
+        raw[3][4] = json!(2);
+        fake.write("grid", raw.clone());
+        let book = fake.workbook();
+        let original = book.read(date()).unwrap();
+        let mut after = original.rows.clone();
+        after[0].amount = -425;
+        raw[3][4] = json!(4.25);
+        fake.write("after", raw);
+        fake.write(marker, json!(true));
+        assert!(book.apply(&original, &after).is_err(), "{marker}");
+        assert_eq!(fake.root.path().join("batch").exists(), written);
+    }
 }
 
 #[cfg(unix)]
