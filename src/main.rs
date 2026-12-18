@@ -5,7 +5,7 @@ use finance::{
     app::{self, JobLock},
     config::Settings,
     enable, notify,
-    report::{self, Options},
+    report::{self, Options, agent},
     sheets::Row,
     store::Store,
 };
@@ -65,6 +65,51 @@ enum Action {
         #[arg(long)]
         notify: bool,
     },
+    /// Emit private evidence and suggested changes for an agent to review
+    Propose {
+        /// Inspect conflicts for a single month outside the daily review window
+        #[arg(long)]
+        month: Option<NaiveDate>,
+        /// Review just one past month and check its effect on today's balances
+        #[arg(long, conflicts_with = "month")]
+        review_month: Option<NaiveDate>,
+    },
+    /// Inspect or finish an interrupted sheet batch without resending it
+    Recover {
+        /// First day of the affected month, required for multiple pending batches
+        #[arg(long)]
+        month: Option<NaiveDate>,
+        /// Attest that the remote request has finished before clearing an unchanged tab
+        #[arg(long, requires = "apply")]
+        confirm_finished: bool,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Reopen a conflicting saved match for fresh review without editing the workbook
+    ReopenMatch {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        month: NaiveDate,
+        /// Zero-based index in this month's saved_conflicts array
+        #[arg(long)]
+        conflict: usize,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Validate one complete agent reply, previewing unless --apply is given
+    Execute {
+        /// JSON file, or - for standard input
+        #[arg(long)]
+        decisions: PathBuf,
+        /// Select the same historical scope as propose --review-month
+        #[arg(long, conflicts_with = "notify")]
+        review_month: Option<NaiveDate>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        notify: bool,
+    },
     /// Last refresh per source
     Connections,
     /// Refresh the local bank history without writing to Sheets
@@ -108,6 +153,10 @@ impl Action {
         matches!(
             self,
             Self::Sync { .. }
+                | Self::Propose { .. }
+                | Self::ReopenMatch { .. }
+                | Self::Recover { .. }
+                | Self::Execute { .. }
                 | Self::Reconcile { .. }
                 | Self::Daily { .. }
                 | Self::Forecast { .. }
@@ -137,14 +186,36 @@ fn open_store(conf: &Settings, create: bool) -> Result<Store> {
     Store::open(&conf.database)
 }
 
+fn read_decisions(decisions: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let reader: Box<dyn Read> = if decisions.as_os_str() == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(decisions).context("cannot open agent decisions")?)
+    };
+    const LIMIT: u64 = 1024 * 1024;
+    let mut input = vec![];
+    reader
+        .take(LIMIT + 1)
+        .read_to_end(&mut input)
+        .context("cannot read agent decisions")?;
+    ensure!(input.len() as u64 <= LIMIT, "agent response exceeds 1 MiB");
+    Ok(input)
+}
+
 fn run(cli: &Cli) -> Result<Outcome> {
+    // a slow or stalled producer must not hold up the scheduled import
+    let input = match &cli.command {
+        Action::Execute { decisions, .. } => read_decisions(decisions)?,
+        _ => vec![],
+    };
     let conf = Settings::load(&cli.config)?;
-    let today = Local::now().date_naive();
     let _lock = cli
         .command
         .exclusive()
         .then(|| JobLock::acquire(&conf.database))
         .transpose()?;
+    let today = Local::now().date_naive();
     match &cli.command {
         Action::Authorize {
             bank,
@@ -166,6 +237,13 @@ fn run(cli: &Cli) -> Result<Outcome> {
             description,
             apply,
         } => {
+            ensure!(
+                !*apply || !conf.require_agent,
+                "direct writes disabled in agent mode"
+            );
+            if *apply && conf.database.is_file() {
+                open_store(&conf, false)?.require_settled(*date)?;
+            }
             let item = Row {
                 date: *date,
                 amount: *amount,
@@ -199,6 +277,95 @@ fn run(cli: &Cli) -> Result<Outcome> {
                 outcome.undelivered = notify::send_markdown(path, &daily.telegram()).err();
             }
             Ok(outcome)
+        }
+        Action::Propose {
+            month,
+            review_month,
+        } => {
+            ensure!(
+                cli.json,
+                "use finance propose --json and protect its output"
+            );
+            let store = open_store(&conf, false)?;
+            Outcome::of(match month {
+                Some(date) => agent::inspect(&conf, &store, today, *date)?,
+                None => agent::propose(&conf, &store, today, *review_month)?,
+            })
+        }
+        Action::Recover {
+            month,
+            apply,
+            confirm_finished,
+        } => Outcome::of(app::recover(
+            &conf,
+            &mut open_store(&conf, false)?,
+            *month,
+            *apply,
+            *confirm_finished,
+        )?),
+        Action::ReopenMatch {
+            snapshot,
+            month,
+            conflict,
+            apply,
+        } => Outcome::of(agent::reopen(
+            &conf,
+            &mut open_store(&conf, false)?,
+            today,
+            snapshot,
+            *month,
+            *conflict,
+            *apply,
+        )?),
+        Action::Execute {
+            apply,
+            notify,
+            review_month,
+            ..
+        } => {
+            let telegram = if *notify {
+                Some(
+                    conf.telegram_file
+                        .as_deref()
+                        .context("missing Telegram configuration")?,
+                )
+            } else {
+                None
+            };
+            let result = agent::execute(
+                &conf,
+                &mut open_store(&conf, false)?,
+                today,
+                *review_month,
+                &input,
+                *apply,
+            )?;
+            match result {
+                agent::Outcome::Reviewed {
+                    report: daily,
+                    changes,
+                    difference,
+                } => {
+                    let mut outcome = Outcome::of(&daily)?;
+                    outcome.value["changes"] = Value::Array(changes);
+                    outcome.value["difference_after"] = serde_json::to_value(difference)?;
+                    if let Some(path) = telegram {
+                        outcome.undelivered = notify::send_markdown(path, &daily.telegram()).err();
+                    }
+                    Ok(outcome)
+                }
+                agent::Outcome::Deferred(question) => {
+                    let summary = "Finance needs clarification. Check the private review. No changes were made.";
+                    let mut outcome = Outcome::of(
+                        json!({"date":today,"applied":false,"summary":summary,
+                        "question":question,"review":[{"reason":"agent_deferred"}],"added":0,"updated":0,"forecasts":[]}),
+                    )?;
+                    if let Some(path) = telegram {
+                        outcome.undelivered = notify::send(path, summary).err();
+                    }
+                    Ok(outcome)
+                }
+            }
         }
         Action::Status => Outcome::of(app::freshness(&open_store(&conf, false)?, today)?),
         Action::Connections => {

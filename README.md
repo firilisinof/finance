@@ -25,13 +25,23 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 | `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
 | `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
 | `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
+| `propose [--month DATE \| --review-month DATE] --json` | Daily proposal, single-month inspection or a historical proposal | yes | no |
+| `recover [--month DATE] [--apply] [--confirm-finished]` | Check an interrupted batch against the workbook | no | local history with `--apply` |
+| `reopen-match --snapshot HASH --month DATE --conflict INDEX [--apply]` | Return one conflicting match to review | yes | local history with `--apply` |
+| `execute --decisions FILE [--apply] [--notify \| --review-month DATE]` | Check an agent reply against a fresh snapshot | yes | sheet and matches with `--apply`, Telegram with `--notify` |
 | `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet and local matches with `--apply`, Telegram with `--notify` |
 | `forecast --until DATE` | Balances projected to a date | yes | no |
 | `authorize --bank NAME --country CODE --redirect URL --output FILE` | Interactive Enable Banking consent | no | bank consent and a new session file |
 
 Add `--json` for machine-readable output. The sync date uses the machine's local time. If midnight passes after a sync, run `sync` again before using `reconcile`, `daily` or `forecast`.
 
-The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily` and `forecast` take an exclusive lock on `<database>.lock`, including during previews.
+The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`, including during previews. The executor reads the bounded reply before taking the lock.
+
+## Agent review
+
+See the [workflow diagram and agent guide](docs/agent.md) to run `finance-agent` after the import. The agent can match grouped deposits, skip internal transfers, confirm estimates, post movements or ask for clarification. Finance validates every decision. Set `require_agent = true` above the first TOML section to disable direct writes. Agent previews share sensitive data with the selected model.
+
+When upgrading an existing budget, review confirmed card statement rows with the agent. Direct reconciliation now requires a verified payment link or an applicable reviewed rule before treating a statement as settled. Use [historical review](docs/agent.md#review-a-past-month) to check one older tab without disabling the agent requirement.
 
 ## Configuration
 
@@ -87,6 +97,8 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
 
+Use a distinct label for each card. A label helps the agent identify a payment. Use a verified [`pay_bill` decision](docs/agent.md) for a full payment in the same month. Direct reconciliation flags unlinked payments for review. Open bills stay in the forecast as estimates. Use the reviewed rules below for a financed balance or a payment in an adjacent month.
+
 ### Reviewed transactions
 
 For a confirmed same-day transfer or separate payments of the same amount, record the exact account and transaction references in the private ledger configuration. Amounts are positive minor units. Use distinct labels for the receipts.
@@ -127,6 +139,21 @@ action.financed_bill.payment_label = "Fatura Example (partial)"
 
 Only that statement is skipped. Daily reports show the original financed principal while the rule is configured. Keep estimates for upcoming installments and fees until they appear on later statements.
 
+An equal debit in an adjacent month within seven days of a closed statement's due date can mean the bank balance already reflects the payment. Finance flags `cross_month_payment`. Check the statement and debit. For a full payment, keep one confirmed row in the debit month with its actual date, amount and a distinct label. Clear the corresponding estimate in the due month. Record your decision in the private configuration.
+
+```toml
+[[budget.reviewed]]
+date = "2026-04-01"
+currency = "EUR"
+amount = 3400
+action.adjacent_debit.debit = { account = "account-a", id = "debit" }
+action.adjacent_debit.card = "pluggy:bank:example-id"
+action.adjacent_debit.due = "2026-03-31"
+action.adjacent_debit.resolution.payment = "March card payment"
+```
+
+For an unrelated debit, replace the last line with `action.adjacent_debit.resolution = "unrelated"`. The bill stays estimated and the debit still needs a decision. A provisional bank reference cannot clear the warning. Check both tabs before applying. Finance checks the manual row when it loads the debit month.
+
 ### Cash recorded on the sheet
 
 To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
@@ -154,6 +181,18 @@ Finance expects Portuguese month tabs like `Mar√ßo 2026`, headers `Data, Descri√
 
 When Enable Banking omits the bank reference on a booked transaction with remittance details, Finance creates a provisional ID from the account, booking date, signed amount and description. Each refresh rebuilds provisional records within its date range. Duplicate IDs stop the import. Check provisional matches before writing.
 
-Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
+Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. If a refresh omits a stable bank booking within its date range, Finance keeps the cached transaction but stops using it as current evidence. Affected saved matches require review until the booking returns or the operator resolves the conflict.
 
-Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database whose schema version is newer than the build supports. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.
+Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. For interrupted reconciliation writes, [inspect the pending batch](docs/agent.md#recover-an-interrupted-batch) before retrying.
+
+You can rename an ordinary matched row when its date, signed amount, currency and confirmed status still identify it uniquely. Keep reserved labels intact. Inspect `saved_conflicts` in a fresh private proposal for changed bank evidence or missing or ambiguous rows. These conflicts block daily writes and forecasts. Follow the [recovery procedure](docs/agent.md#reopen-a-conflicting-match) if the original evidence needs correction.
+
+## Upgrading a shared database
+
+Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Even a preview can migrate the database. Older builds refuse newer schemas.
+
+1. Pause both jobs and finish any pending batch. Take a private backup through the SQLite online backup API. Check its integrity and record the current build.
+2. Upgrade the importer, reviewer and interactive CLI together. Verify the migration on a copy first. Check `status --json` and run a preview before resuming the schedule.
+3. If rollback is necessary, pause both jobs again. Restore the matching build and backup together only if no intervening work would be lost. Otherwise preserve the current database, reconcile later sheet edits and saved decisions, and repair forward. Restoring SQLite cannot undo sheet edits.
+
+The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.

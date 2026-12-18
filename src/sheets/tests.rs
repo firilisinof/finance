@@ -173,6 +173,38 @@ fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
 }
 
 #[test]
+fn recovery_fingerprint_preserves_the_type_of_zero_amounts() -> Result<()> {
+    let mut raw = grid();
+    raw[3][4] = json!(0);
+    raw[3][2] = json!("Despesa");
+    let before = sample(raw.clone())?;
+    raw[3][2] = json!("Receita");
+    let changed = sample(raw)?;
+    assert_eq!(before.rows, changed.rows);
+    assert_ne!(before.fingerprint()?, changed.fingerprint()?);
+    Ok(())
+}
+
+#[test]
+fn planned_mappings_protect_formulas_amounts_and_confirmations() {
+    let month = sample(grid()).unwrap();
+    let mut rows = month.rows.clone();
+    rows[0].estimated = false;
+    assert!(mapped_changes(&month, &rows, &[0]).is_err());
+    let mut source = grid();
+    source[3][4] = json!(3.9);
+    let numeric = sample(source.clone()).unwrap();
+    assert_eq!(mapped_changes(&numeric, &rows, &[0]).unwrap().len(), 1);
+    rows[0].amount -= 1;
+    assert!(mapped_changes(&numeric, &rows, &[0]).is_err());
+    source[3][3] = json!("Confirmado");
+    assert!(mapped_changes(&sample(source).unwrap(), &rows, &[0]).is_err());
+    let sorted = vec![extra(), numeric.rows[0].clone()];
+    assert!(mapped_changes(&numeric, &sorted, &[1, 1]).is_err());
+    assert!(mapped_changes(&numeric, &sorted, &[2, 0]).is_err());
+}
+
+#[test]
 fn does_not_overwrite_manual_confirmations_or_rename_estimates() {
     let mut source = grid();
     source[3][4] = json!(2);
@@ -493,5 +525,36 @@ fn accepts_only_tiny_decimal_noise_from_evaluated_formulas() {
         let mut literal = grid();
         literal[3][4] = json!(number);
         assert!(sample(literal).is_err());
+    }
+}
+
+#[test]
+fn exact_signed_carry_in_respects_the_subcent_tolerance_and_range() {
+    let parse = |text: &str| carry_in(&serde_json::from_str::<Value>(text).unwrap());
+    for (number, cents) in [
+        ("1073741824.09", 107374182409_i64),
+        ("-1073741824.09", -107374182409),
+        ("1.019999999", 102),
+        ("1.020000001", 102),
+        ("-0.01", -1),
+        ("999999999999.99", 99999999999999),
+        ("-7.12e2", -71200),
+        ("1e-8", 0),
+        ("-999999999999.990000001", -99999999999999),
+    ] {
+        assert_eq!(parse(number), Some(cents), "{number}");
+    }
+    for number in [
+        "0.001",
+        "-1.0000001",
+        "1.9999999",
+        "1e-7",
+        "1e12",
+        "-1e12",
+        "1e9999",
+        "null",
+        r#""1.00""#,
+    ] {
+        assert_eq!(parse(number), None, "{number}");
     }
 }

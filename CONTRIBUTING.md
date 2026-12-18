@@ -4,7 +4,7 @@ Finance handles real bank data for one person. Changes favor refusing to act ove
 
 ## Environment
 
-`nix develop` provides Rust, rustfmt, clippy, pkg-config and SQLite. The Nix build links the SQLite library that pkg-config finds. Outside Nix, install pkg-config, the SQLite development library and Rust at or above the `rust-version` in `Cargo.toml`.
+`nix develop` provides Rust, rustfmt, clippy, jq, pkg-config and SQLite. The Nix build links the SQLite library that pkg-config finds. Outside Nix, install jq, pkg-config, the SQLite development library and Rust at or above the `rust-version` in `Cargo.toml`.
 
 ## Checks
 
@@ -22,7 +22,7 @@ nix flake check
 - Add a failing test before implementing a change. A bug fix needs a regression test.
 - Use invented names, `example.org` addresses and synthetic IDs. Never copy a real description, amount or identifier from the installation.
 - Never call a real service. Inject the transport, as the existing tests do with closures, the Pluggy `Api` trait and the fake `gog` script.
-- Keep tests independent of the current date where possible. CLI tests that must use today's date build their fixtures from `chrono::Local`.
+- Keep tests independent of the current date where possible. CLI fixtures that need today's date use `test_day()` and the shared subprocess time zone in `tests/cli.rs`.
 - When an error can involve a credential, an ID or a private value, assert that the message does not contain it.
 
 ## Errors and output

@@ -1,5 +1,6 @@
 //! The daily check: plan every loaded month, forecast spending room and optionally apply.
 
+pub mod agent;
 mod telegram;
 
 use crate::{
@@ -217,106 +218,220 @@ pub fn daily(
     today: NaiveDate,
     options: Options,
 ) -> Result<Daily> {
-    crate::app::require_fresh(store, today)?;
-    let book = Workbook::open(conf.sheets()?)?;
-    let tabs = book.months();
-    let end = match options.until.or(conf.planning_end) {
-        Some(end) => end,
-        None => last_day(*tabs.last().context("no budget horizon")?)?,
-    };
     ensure!(
-        (0..=3660).contains(&(end - today).num_days()),
-        "invalid budget end date"
+        !options.apply || !conf.require_agent,
+        "agent decisions required, use finance execute"
     );
-    let snapshot = store.read()?;
-    let history = store.history()?;
-    let first = first_month(today, &tabs);
-    let mut planned = earlier_cash(conf, &book, today, first)?;
-    let mut months: Vec<(Month, Plan)> = vec![];
-    // each month repeats the card checks, so collapse identical items
-    let mut review = BTreeSet::new();
-    let mut month = first;
-    while month <= end {
-        let before = book.read(month)?;
-        let plan = budget::plan(
-            &snapshot,
-            &before.rows,
-            &conf.budget,
-            month,
-            last_day(month)?,
-            &history,
-        )?;
-        sheets::validate(&before, &plan.rows)?;
-        review.extend(plan.review.iter().cloned());
-        planned.extend(plan.rows.iter().cloned());
-        months.push((before, plan));
-        month = month
-            .checked_add_months(Months::new(1))
-            .context("invalid date")?;
-    }
-    let mut report = Daily {
-        date: today,
-        summary: String::new(),
-        provisional: months
-            .iter()
-            .flat_map(|(_, plan)| &plan.matched)
-            .filter(|e| e.is_provisional())
-            .count(),
-        review,
-        added: months.iter().map(|(_, plan)| plan.added).sum(),
-        updated: months.iter().map(|(_, plan)| plan.updated).sum(),
-        applied: false,
-        forecasts: vec![],
-        notes: vec![],
-    };
-    if report.review.is_empty() {
-        let stipend = conf.stipend_label.as_ref().and_then(|label| {
-            planned
-                .iter()
-                .filter(|r| {
-                    r.estimated
-                        && r.amount > 0
-                        && r.date > today
-                        && r.description.starts_with(label)
-                })
-                .map(|r| r.date)
-                .min()
-        });
-        for (label, until) in horizons(today, end, stipend) {
-            let balances = budget::forecast(&snapshot, &planned, &conf.budget, today, until)?;
-            report.forecasts.push(Horizon {
-                label,
-                until,
-                balances,
-            });
+    let window = Window::load(conf, store, today, options.until, None)?;
+    let evidence = budget::Evidence::new(&window.snapshot, today);
+    let plans = window
+        .months
+        .iter()
+        .map(|before| window.suggest(before, &evidence))
+        .collect::<Result<Vec<_>>>()?;
+    window.finish(store, plans, options.apply, None)
+}
+
+/// One consistent read of all inputs to either the planner or an agent review.
+struct Window<'a> {
+    conf: &'a Settings,
+    book: Workbook<'a>,
+    snapshot: crate::Snapshot,
+    history: crate::store::History,
+    today: NaiveDate,
+    end: NaiveDate,
+    cash: Vec<Row>,
+    months: Vec<Month>,
+    // a historical run checks the later confirmed balances without planning their rows
+    balance_only: Vec<Month>,
+}
+
+impl<'a> Window<'a> {
+    fn load(
+        conf: &'a Settings,
+        store: &Store,
+        today: NaiveDate,
+        until: Option<NaiveDate>,
+        review_month: Option<NaiveDate>,
+    ) -> Result<Self> {
+        crate::app::require_fresh(store, today)?;
+        let book = Workbook::open(conf.sheets()?)?;
+        let tabs = book.months();
+        let end = match review_month.map(|_| today).or(until).or(conf.planning_end) {
+            Some(end) => end,
+            None => last_day(*tabs.last().context("no budget horizon")?)?,
+        };
+        ensure!(
+            (0..=3660).contains(&(end - today).num_days()),
+            "invalid budget end date"
+        );
+        let snapshot = store.review_snapshot()?;
+        let history = store.history()?;
+        let first = match review_month {
+            Some(month) => {
+                ensure!(
+                    month.day() == 1
+                        && month < today.with_day(1).context("invalid date")?
+                        && (today - month).num_days() <= 3660,
+                    "select the first day of a past month within ten years"
+                );
+                month
+            }
+            None => first_month(today, &tabs),
+        };
+        let cash = earlier_cash(conf, &book, today, first)?;
+        let mut months = vec![];
+        let mut month = first;
+        while month <= end {
+            months.push(book.read(month)?);
+            month = month
+                .checked_add_months(Months::new(1))
+                .context("invalid date")?;
         }
-        let expected: BTreeSet<_> = snapshot
-            .accounts
-            .iter()
-            .filter(|a| a.expected_balance && !conf.budget.exclude_accounts.contains(&a.id))
-            .map(|a| display_name(&a.name))
-            .collect();
-        report.notes.extend(
-            expected
-                .into_iter()
-                .map(|name| Note::Expected(name.to_owned())),
-        );
-        report.notes.extend(
-            conf.budget
-                .reviewed
+        let balance_only = if review_month.is_some() {
+            let later = months.split_off(1);
+            for m in &later {
+                store.require_settled(m.month)?;
+            }
+            later
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            conf,
+            book,
+            snapshot,
+            history,
+            today,
+            end,
+            cash,
+            months,
+            balance_only,
+        })
+    }
+
+    fn suggest(&self, before: &Month, evidence: &budget::Evidence<'_>) -> Result<Plan> {
+        budget::plan(
+            evidence,
+            &before.rows,
+            &self.conf.budget,
+            before.month,
+            last_day(before.month)?,
+            &self.history,
+        )
+    }
+
+    fn finish(
+        self,
+        store: &mut Store,
+        plans: Vec<Plan>,
+        apply: bool,
+        opening: Option<&sheets::Opening>,
+    ) -> Result<Daily> {
+        ensure!(self.months.len() == plans.len(), "missing monthly plan");
+        if apply
+            && opening.is_some()
+            && plans.iter().all(|p| p.review.is_empty())
+            && plans
                 .iter()
-                .filter_map(|rule| financing_note(rule, today)),
-        );
-        if options.apply {
-            for (before, plan) in &months {
-                book.apply(before, &plan.rows)?;
-                store.record(&plan.matched)?;
+                .any(|p| p.added != 0 || p.updated != 0 || !p.matched.is_empty())
+        {
+            let first = self.months.first().context("missing review month")?.month;
+            ensure!(
+                earlier_cash(self.conf, &self.book, self.today, first)? == self.cash,
+                "cash rows changed, request a fresh proposal"
+            );
+            self.book
+                .verify_months(self.months.iter().chain(&self.balance_only))?;
+        }
+        let historical = !self.balance_only.is_empty();
+        let Self {
+            conf,
+            book,
+            snapshot,
+            today,
+            end,
+            cash: mut planned,
+            months,
+            ..
+        } = self;
+        let months: Vec<_> = months.into_iter().zip(plans).collect();
+        let mut review = BTreeSet::new();
+        let mut batches = Vec::new();
+        for (before, plan) in &months {
+            batches.push(sheets::Batch::new(before, plan)?);
+            review.extend(plan.review.iter().cloned());
+            planned.extend(plan.rows.iter().cloned());
+        }
+        let mut report = Daily {
+            date: today,
+            summary: String::new(),
+            provisional: months
+                .iter()
+                .flat_map(|(_, plan)| &plan.matched)
+                .filter(|e| e.is_provisional())
+                .count(),
+            review,
+            added: months.iter().map(|(_, plan)| plan.added).sum(),
+            updated: months.iter().map(|(_, plan)| plan.updated).sum(),
+            applied: false,
+            forecasts: vec![],
+            notes: vec![],
+        };
+        if report.review.is_empty() && !historical {
+            let stipend = conf.stipend_label.as_ref().and_then(|label| {
+                planned
+                    .iter()
+                    .filter(|r| {
+                        r.estimated
+                            && r.amount > 0
+                            && r.date > today
+                            && r.description.starts_with(label)
+                    })
+                    .map(|r| r.date)
+                    .min()
+            });
+            for (label, until) in horizons(today, end, stipend) {
+                let balances = budget::forecast(&snapshot, &planned, &conf.budget, today, until)?;
+                report.forecasts.push(Horizon {
+                    label,
+                    until,
+                    balances,
+                });
+            }
+            let expected: BTreeSet<_> = snapshot
+                .accounts
+                .iter()
+                .filter(|a| a.expected_balance && !conf.budget.exclude_accounts.contains(&a.id))
+                .map(|a| display_name(&a.name))
+                .collect();
+            report.notes.extend(
+                expected
+                    .into_iter()
+                    .map(|name| Note::Expected(name.to_owned())),
+            );
+            report.notes.extend(
+                conf.budget
+                    .reviewed
+                    .iter()
+                    .filter_map(|rule| financing_note(rule, today)),
+            );
+        }
+        if apply && report.review.is_empty() {
+            for batch in &batches {
+                crate::app::commit(store, &book, batch, opening)?;
             }
             report.applied = true;
         }
+        report.summary = summary(&report);
+        if historical {
+            report.summary.push_str(&format!(
+                "\nHistorical review for {} only. No forecast.",
+                months[0].0.month
+            ));
+        }
+        Ok(report)
     }
-    report.summary = summary(&report);
-    Ok(report)
 }
 
 #[cfg(test)]

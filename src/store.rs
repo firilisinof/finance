@@ -1,9 +1,12 @@
 //! Each provider's account list is a full snapshot. Preserve older movements.
-use crate::{Entry, Snapshot};
+use crate::{
+    Entry, Snapshot,
+    budget::{Plan, agent::Link},
+};
 use anyhow::{Context, Result, ensure};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -15,10 +18,56 @@ use std::{
 /// Schema migrations in order. `PRAGMA user_version` records how many have run.
 /// Append new files, never edit applied ones. The first is idempotent so that
 /// databases created before versioning adopt it.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001.sql"),
+    include_str!("../migrations/002.sql"),
+    include_str!("../migrations/003.sql"),
+    include_str!("../migrations/004.sql"),
+    include_str!("../migrations/005.sql"),
+];
 
 pub struct Store(Connection);
-pub type History = BTreeMap<(String, String), Entry>;
+#[derive(Clone, Default)]
+pub struct History {
+    pub(crate) applied: BTreeMap<(String, String), Entry>,
+    pub(crate) links: Vec<Link>,
+    pub(crate) pending: BTreeMap<NaiveDate, Vec<Entry>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
+    matched: Vec<Entry>,
+    links: Vec<Link>,
+}
+
+impl From<&Plan> for Record {
+    fn from(plan: &Plan) -> Self {
+        Self {
+            matched: plan.matched.clone(),
+            links: plan
+                .links
+                .iter()
+                .filter(|link| link.stable())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub month: NaiveDate,
+    pub before: String,
+    pub after: String,
+    pub opening: Option<crate::sheets::Opening>,
+    pub record: Record,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn many<T: DeserializeOwned>(conn: &Connection, sql: &str) -> Result<Vec<T>> {
     let mut stmt = conn.prepare(sql)?;
@@ -60,6 +109,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let Some(sql) = MIGRATIONS.get(index) else {
             break;
         };
+        if index == 4 {
+            ensure!(
+                !tx.query_row("SELECT EXISTS(SELECT 1 FROM pending_batch)", [], |r| r
+                    .get::<_, bool>(0))?,
+                "finish the pending sheet batch with schema version 4 before upgrading"
+            );
+        }
         tx.execute_batch(sql)
             .with_context(|| format!("database migration {} failed", index + 1))?;
         tx.pragma_update(None, "user_version", index + 1)?;
@@ -147,6 +203,13 @@ impl Store {
                     "DELETE FROM movement WHERE account=?1 AND posted>=?2 AND substr(id,1,length(?3))=?3",
                     params![a.id, since.to_string(), Entry::PROVISIONAL],
                 )?;
+                // a reported movement replaces this marker in the same transaction
+                if a.kind == crate::Kind::Bank {
+                    tx.execute(
+                        "UPDATE movement SET omitted=1 WHERE account=?1 AND posted BETWEEN ?2 AND ?3",
+                        params![a.id, since.to_string(), date.to_string()],
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM bill WHERE account=?1 AND due>=?2",
                     params![a.id, since.to_string()],
@@ -170,7 +233,7 @@ impl Store {
                     "duplicate transaction or unknown account"
                 );
                 tx.execute(
-                    "INSERT OR REPLACE INTO movement VALUES (?1,?2,?3,?4,?5)",
+                    "INSERT OR REPLACE INTO movement(account,id,posted,pending,body) VALUES (?1,?2,?3,?4,?5)",
                     params![
                         e.account,
                         e.id,
@@ -205,31 +268,145 @@ impl Store {
         Ok(())
     }
     pub fn read(&self) -> Result<Snapshot> {
+        self.snapshot("SELECT body FROM movement ORDER BY posted DESC,account,id")
+    }
+
+    /// Omission is neither evidence of cancellation nor proof of a payment.
+    pub(crate) fn review_snapshot(&self) -> Result<Snapshot> {
+        self.snapshot("SELECT body FROM movement WHERE omitted=0 ORDER BY posted DESC,account,id")
+    }
+
+    fn snapshot(&self, entries: &str) -> Result<Snapshot> {
         let tx = self.0.unchecked_transaction()?;
         let result = Snapshot {
             accounts: many(&tx, "SELECT body FROM account ORDER BY id")?,
-            entries: many(
-                &tx,
-                "SELECT body FROM movement ORDER BY posted DESC,account,id",
-            )?,
+            entries: many(&tx, entries)?,
             bills: many(&tx, "SELECT body FROM bill ORDER BY due,account")?,
         };
         tx.commit()?;
         Ok(result)
     }
-    pub fn history(&self) -> Result<History> {
-        Ok(many::<Entry>(&self.0, "SELECT body FROM applied")?
-            .into_iter()
-            .map(|e| ((e.account.clone(), e.id.clone()), e))
-            .collect())
+    pub(crate) fn pending_batches(&self) -> Result<Vec<Pending>> {
+        many(&self.0, "SELECT body FROM pending_batch ORDER BY month")
+            .context("invalid pending batch")
     }
-    pub fn record(&mut self, matched: &[Entry]) -> Result<()> {
+
+    pub fn require_settled(&self, date: NaiveDate) -> Result<()> {
+        let month = date.with_day(1).context("invalid month")?;
+        ensure!(
+            !self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_batch WHERE month=?1)",
+                [month.to_string()],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "unfinished sheet batch, inspect finance recover --month {month} --json"
+        );
+        Ok(())
+    }
+
+    pub fn history(&self) -> Result<History> {
+        let tx = self.0.unchecked_transaction()?;
+        let history = History {
+            pending: self
+                .pending_batches()?
+                .into_iter()
+                .map(|p| (p.month, p.record.matched))
+                .collect(),
+            applied: many::<Entry>(&tx, "SELECT body FROM applied")?
+                .into_iter()
+                .map(|e| ((e.account.clone(), e.id.clone()), e))
+                .collect(),
+            links: many(
+                &tx,
+                "SELECT body FROM agent_link WHERE reopened_on IS NULL ORDER BY id",
+            )?,
+        };
+        tx.commit()?;
+        Ok(history)
+    }
+
+    /// Archive one conflicting link in the same order used by history().
+    pub(crate) fn reopen(
+        &mut self,
+        index: usize,
+        link: &Link,
+        snapshot: &Snapshot,
+        today: NaiveDate,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, body): (i64, String) = tx.query_row(
+            "SELECT id,body FROM agent_link WHERE reopened_on IS NULL ORDER BY id LIMIT 1 OFFSET ?1",
+            [index], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        ensure!(
+            serde_json::from_str::<Link>(&body)? == *link,
+            "saved match changed, request a new proposal"
+        );
+        tx.execute(
+            "UPDATE agent_link SET reopened_on=?1 WHERE id=?2",
+            params![today.to_string(), id],
+        )?;
+        for old in &link.entries {
+            if link.row.is_none() {
+                // internal transfers never created ledger rows
+                tx.execute(
+                    "DELETE FROM applied WHERE account=?1 AND id=?2",
+                    params![old.account, old.id],
+                )?;
+            } else if let Some(current) = snapshot
+                .entries
+                .iter()
+                .find(|e| e.account == old.account && e.id == old.id)
+            {
+                // retain the duplicate guard while allowing a corrected amount or date to be matched
+                tx.execute(
+                    "INSERT OR REPLACE INTO applied VALUES (?1,?2,?3)",
+                    params![old.account, old.id, serde_json::to_string(current)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn stage(&self, pending: &Pending) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO pending_batch VALUES (?1,?2)",
+            params![pending.month.to_string(), serde_json::to_string(pending)?],
+        )?;
+        Ok(())
+    }
+
+    /// Retire the durable intent and record the original decision atomically.
+    /// No evidence is recorded when the sheet still matches the pre-write state.
+    pub(crate) fn complete(
+        &mut self,
+        pending: Option<&Pending>,
+        record: Option<&Record>,
+    ) -> Result<()> {
         let tx = self.0.transaction()?;
-        for e in matched {
-            tx.execute(
-                "INSERT OR IGNORE INTO applied VALUES (?1,?2,?3)",
-                params![e.account, e.id, serde_json::to_string(e)?],
-            )?;
+        if let Some(pending) = pending {
+            ensure!(
+                tx.execute(
+                    "DELETE FROM pending_batch WHERE month=?1 AND body=?2",
+                    params![pending.month.to_string(), serde_json::to_string(pending)?]
+                )? == 1,
+                "pending batch changed, inspect recovery"
+            );
+        }
+        if let Some(record) = record {
+            for e in &record.matched {
+                tx.execute(
+                    "INSERT OR IGNORE INTO applied VALUES (?1,?2,?3)",
+                    params![e.account, e.id, serde_json::to_string(e)?],
+                )?;
+            }
+            for link in &record.links {
+                tx.execute(
+                    "INSERT INTO agent_link(body) VALUES (?1)",
+                    [serde_json::to_string(link)?],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -305,6 +482,63 @@ mod tests {
     }
 
     #[test]
+    fn a_version_four_request_must_finish_before_switching_verifiers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        let db = Connection::open(&path)?;
+        for sql in &MIGRATIONS[..4] {
+            db.execute_batch(sql)?;
+        }
+        db.pragma_update(None, "user_version", 4)?;
+        db.execute(
+            "INSERT INTO pending_batch VALUES (1,'private-pending-body')",
+            [],
+        )?;
+        let error = Store::open(&path).err().context("expected pending batch")?;
+        assert!(error.to_string().contains("version 4"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(version(&path)?, 4);
+        assert_eq!(
+            db.execute("DELETE FROM pending_batch WHERE singleton=1", [])?,
+            1
+        );
+        Store::open(&path)?;
+        assert_eq!(version(&path)?, MIGRATIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_batches_are_unique_per_month_and_retire_independently() -> Result<()> {
+        let mut db = Store::open(":memory:".as_ref())?;
+        let january = Pending {
+            month: "2026-01-01".parse()?,
+            before: "old".into(),
+            after: "new".into(),
+            opening: None,
+            record: Record::from(&Plan::default()),
+        };
+        let february = Pending {
+            month: "2026-02-01".parse()?,
+            before: "old".into(),
+            after: "new".into(),
+            opening: None,
+            record: Record::from(&Plan::default()),
+        };
+        db.stage(&january)?;
+        db.stage(&february)?;
+        assert!(db.stage(&january).is_err());
+        assert!(db.require_settled("2026-01-30".parse()?).is_err());
+        assert_eq!(db.pending_batches()?.len(), 2);
+        db.complete(Some(&january), None)?;
+        assert_eq!(db.pending_batches()?.len(), 1);
+        db.require_settled(january.month)?;
+        assert!(db.require_settled(february.month).is_err());
+        db.complete(Some(&february), None)?;
+        db.require_settled(february.month)?;
+        Ok(())
+    }
+
+    #[test]
     fn refuses_a_schema_from_a_newer_build() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("book.sqlite");
@@ -370,6 +604,14 @@ mod tests {
         let tomorrow = d.succ_opt().unwrap();
         db.save("bank", tomorrow, tomorrow, &next)?;
         assert_eq!(db.read()?, s);
+        assert_eq!(db.review_snapshot()?, s);
+        db.save("bank", tomorrow, d, &next)?;
+        assert_eq!(db.read()?, s);
+        assert_eq!(db.review_snapshot()?, next);
+        db.save("bank", tomorrow, tomorrow, &next)?;
+        assert_eq!(db.review_snapshot()?, next);
+        db.save("bank", tomorrow, d, &s)?;
+        assert_eq!(db.review_snapshot()?, s);
         Ok(())
     }
     #[test]
