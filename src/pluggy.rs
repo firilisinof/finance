@@ -102,6 +102,11 @@ fn transaction(account: &Account, provider_id: &str, v: &Value) -> Result<Entry>
         string(v, "accountId")? == provider_id,
         "unexpected Pluggy account"
     );
+    let id = string(v, "id")?;
+    ensure!(
+        !id.starts_with(Entry::PROVISIONAL),
+        "reserved Pluggy transaction ID"
+    );
     let pending = match string(v, "status")? {
         "PENDING" => true,
         "POSTED" => false,
@@ -128,7 +133,7 @@ fn transaction(account: &Account, provider_id: &str, v: &Value) -> Result<Entry>
         );
     }
     Ok(Entry {
-        id: string(v, "id")?.into(),
+        id: id.into(),
         account: account.id.clone(),
         date: date(string(v, "date")?)?,
         description: string(v, "description")?.into(),

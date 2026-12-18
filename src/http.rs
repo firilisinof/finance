@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{
     blocking::{Client, Request},
-    redirect,
+    redirect, retry,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub(crate) fn client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .https_only(true)
         .redirect(redirect::Policy::none())
+        .retry(retry::never())
         .timeout(timeout)
         .build()
         .context("cannot initialize the HTTPS client")
@@ -57,8 +58,7 @@ mod tests {
         let client = client(Duration::from_secs(1))?;
         let request = client.get("http://example.invalid/private-path").build()?;
         let error = json("Example", &client, request).unwrap_err().to_string();
-        assert!(error.starts_with("Example "), "{error}");
-        assert!(!error.contains("private-path"), "{error}");
+        assert_eq!(error, "Example request could not be built");
         Ok(())
     }
 

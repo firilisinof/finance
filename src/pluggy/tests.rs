@@ -49,6 +49,16 @@ fn purchase() -> Value {
 }
 
 #[test]
+fn provider_ids_cannot_be_mistaken_for_provisional_entries() {
+    let card = account("sample", &account_json()).unwrap();
+    let mut tx = purchase();
+    tx["id"] = json!("provisional:private-id");
+    tx["status"] = json!("POSTED");
+    let error = transaction(&card, "a1", &tx).unwrap_err();
+    assert_eq!(error.to_string(), "reserved Pluggy transaction ID");
+}
+
+#[test]
 fn card_and_bank_signs_and_foreign_currency() {
     let mut raw = account_json();
     let card = account("sample", &raw).unwrap();

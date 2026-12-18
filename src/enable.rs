@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::blocking::{Client, RequestBuilder};
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -565,7 +564,7 @@ mod tests {
         tx["entry_reference"] = Value::Null;
         let load = |tx: &Value| import(session(), json!({"transactions":[tx]}), Value::Null);
         let first = load(&tx).unwrap().entries.remove(0);
-        assert!(first.id.starts_with("provisional:"));
+        assert!(first.is_provisional());
         assert!(!first.id.contains("Shop"));
         tx["transaction_id"] = json!("changed");
         assert_eq!(load(&tx).unwrap().entries[0].id, first.id);
