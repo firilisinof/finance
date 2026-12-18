@@ -85,6 +85,9 @@ pub struct Review {
     /// Transaction ID, for use in a `[[budget.reviewed]]` reference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// One-based position in the full list of `[[budget.reviewed]]` rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
     /// Signed minor units.
@@ -99,6 +102,7 @@ impl Review {
             date: None,
             account: None,
             entry: None,
+            rule: None,
             currency: None,
             amount: None,
         }
@@ -130,10 +134,11 @@ impl Review {
         }
     }
 
-    pub(crate) fn rule(reason: Reason, date: NaiveDate, currency: &str) -> Self {
+    pub(crate) fn rule(reason: Reason, date: NaiveDate, currency: &str, index: usize) -> Self {
         Self {
             date: Some(date),
             currency: Some(currency.to_owned()),
+            rule: Some(index + 1),
             ..Self::new(reason)
         }
     }

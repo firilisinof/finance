@@ -1,5 +1,5 @@
 use super::{Daily, Note};
-use finance::{
+use crate::{
     budget::{Outlook, Review},
     notify::Markdown,
 };
@@ -125,8 +125,8 @@ fn money(currency: &str, cents: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::Forecast;
-    use finance::budget::Reason;
+    use crate::budget::Reason;
+    use crate::report::{Horizon, summary};
 
     #[test]
     fn formats_signed_minor_units_without_rounding() {
@@ -156,7 +156,7 @@ mod tests {
             provisional: 0,
             summary: String::new(),
             review: Default::default(),
-            forecasts: vec![Forecast {
+            forecasts: vec![Horizon {
                 label: "Before stipend",
                 until,
                 balances: vec![balance("BRL", 340001, -1234), balance("EUR", 20100, 5010)],
@@ -197,6 +197,7 @@ Before stipend · 4 Apr 2026
             date: Some("2026-03-22".parse().unwrap()),
             account: Some("private-account".into()),
             entry: amount.map(|_| "private-entry".into()),
+            rule: None,
             currency: amount.map(|_| "EUR".into()),
             amount,
         }
@@ -261,7 +262,7 @@ Before stipend · 4 Apr 2026
     #[test]
     fn shows_multiple_horizons_and_preserves_material_caveats() {
         let mut daily = sample();
-        daily.forecasts.push(Forecast {
+        daily.forecasts.push(Horizon {
             label: "Budget end",
             until: "2026-07-31".parse().unwrap(),
             balances: vec![Outlook {
@@ -292,9 +293,8 @@ Before stipend · 4 Apr 2026
         let mut daily = sample();
         let ordinary = daily.telegram();
         daily.provisional = 5;
-        daily
-            .summary
-            .push_str("Review transactions without a bank reference (5).");
+        daily.summary = summary(&daily);
+        assert!(daily.summary.contains("without a bank reference (5)"));
         assert_eq!(ordinary.as_str(), daily.telegram().as_str());
         assert_eq!(serde_json::to_value(&daily).unwrap()["provisional"], 5);
     }
