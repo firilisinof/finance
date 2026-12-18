@@ -1,5 +1,5 @@
 use super::{Daily, Note};
-use finance::{budget::Outlook, notify::Markdown};
+use crate::{budget::Outlook, notify::Markdown};
 
 fn balances(message: &mut Markdown, values: &[Outlook], select: fn(&Outlook) -> i64) {
     for (i, balance) in values.iter().enumerate() {
@@ -116,8 +116,8 @@ fn money(currency: &str, cents: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::Forecast;
-    use finance::budget::Review;
+    use crate::budget::Review;
+    use crate::report::Horizon;
 
     #[test]
     fn formats_signed_minor_units_without_rounding() {
@@ -147,7 +147,7 @@ mod tests {
             provisional: 0,
             summary: String::new(),
             review: Default::default(),
-            forecasts: vec![Forecast {
+            forecasts: vec![Horizon {
                 label: "Before stipend",
                 until,
                 balances: vec![balance("BRL", 340001, -1234), balance("EUR", 20100, 5010)],
@@ -185,7 +185,7 @@ Before stipend · 4 Apr 2026
     #[test]
     fn shows_multiple_horizons_and_preserves_material_caveats() {
         let mut daily = sample();
-        daily.forecasts.push(Forecast {
+        daily.forecasts.push(Horizon {
             label: "Budget end",
             until: "2026-07-31".parse().unwrap(),
             balances: vec![Outlook {
@@ -222,10 +222,11 @@ Before stipend · 4 Apr 2026
                 .contains(r"without a bank reference \(3\)")
         );
         daily.review.insert(Review {
-            reason: finance::budget::Reason::UnmappedCard,
+            reason: crate::budget::Reason::UnmappedCard,
             date: Some(daily.date),
             account: None,
             entry: None,
+            rule: None,
             currency: None,
             amount: None,
         });
