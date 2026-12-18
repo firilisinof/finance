@@ -1,13 +1,21 @@
 //! Each provider's account list is a full snapshot. Preserve older movements.
 use crate::{Entry, Snapshot};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, HashSet},
+    fs::File,
+    io::ErrorKind,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
+
+/// Schema migrations in order. `PRAGMA user_version` records how many have run.
+/// Append new files, never edit applied ones. The first is idempotent so that
+/// databases created before versioning adopt it.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/001.sql")];
 
 pub struct Store(Connection);
 pub type History = BTreeMap<(String, String), Entry>;
@@ -18,12 +26,65 @@ fn many<T: DeserializeOwned>(conn: &Connection, sql: &str) -> Result<Vec<T>> {
     records.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
 }
 
+/// The import and budget processes share the database through a group, but
+/// SQLite creates files as 0644. Create it ourselves, still subject to the umask.
+fn create_shared(path: &Path) -> Result<()> {
+    match File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o660)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).context("cannot create the Finance database"),
+    }
+}
+
+fn schema_version(conn: &Connection) -> Result<usize> {
+    let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        version <= MIGRATIONS.len(),
+        "database schema {version} is newer than this Finance build supports ({}), upgrade Finance",
+        MIGRATIONS.len()
+    );
+    Ok(version)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let mut version = schema_version(conn)?;
+    while version < MIGRATIONS.len() {
+        // another process may have migrated while we waited for the write lock
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let index = schema_version(&tx)?;
+        let Some(sql) = MIGRATIONS.get(index) else {
+            break;
+        };
+        tx.execute_batch(sql)
+            .with_context(|| format!("database migration {} failed", index + 1))?;
+        tx.pragma_update(None, "user_version", index + 1)?;
+        tx.commit()?;
+        version = index + 1;
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Open or create the database and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = if path == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
+            create_shared(path)?;
+            // only create_shared may create files, so SQLite cannot bypass its mode
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        };
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        conn.execute_batch(include_str!("../migrations/001.sql"))?;
+        migrate(&mut conn)?;
         Ok(Self(conn))
     }
     pub fn begin_sync(&self) -> Result<()> {
@@ -221,6 +282,78 @@ mod tests {
         }
         Ok(())
     }
+    fn version(path: &Path) -> Result<usize> {
+        Ok(Connection::open(path)?.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    #[test]
+    fn adopts_an_unversioned_database_and_keeps_its_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        let legacy = Connection::open(&path)?;
+        legacy.execute_batch(MIGRATIONS[0])?;
+        legacy.execute("INSERT INTO sync_state VALUES (1,1)", [])?;
+        drop(legacy);
+        assert_eq!(version(&path)?, 0);
+        let store = Store::open(&path)?;
+        assert!(store.ready()?);
+        drop(store);
+        assert_eq!(version(&path)?, MIGRATIONS.len());
+        Store::open(&path)?;
+        assert_eq!(version(&path)?, MIGRATIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_schema_from_a_newer_build() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        drop(Store::open(&path)?);
+        Connection::open(&path)?.pragma_update(None, "user_version", MIGRATIONS.len() + 1)?;
+        let error = Store::open(&path).err().context("expected an error")?;
+        assert!(error.to_string().contains("upgrade Finance"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_cannot_create_a_database_through_a_dangling_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("link.sqlite");
+        let target = dir.path().join("missing.sqlite");
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(Store::open(&path).is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_migration_rolls_back_tables_and_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        let legacy = Connection::open(&path)?;
+        legacy.execute_batch("CREATE TABLE legacy(v TEXT); CREATE INDEX movement ON legacy(v);")?;
+        assert!(Store::open(&path).is_err());
+        assert_eq!(version(&path)?, 0);
+        assert!(!legacy.table_exists(None, "account")?);
+        legacy.execute_batch("DROP INDEX movement;")?;
+        Store::open(&path)?;
+        assert_eq!(version(&path)?, MIGRATIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn creates_the_database_without_world_access() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        drop(Store::open(&path)?);
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(mode & 0o600, 0o600);
+        // the umask may remove group bits, but nothing grants others access
+        assert_eq!(mode & 0o007, 0, "{mode:o}");
+        Ok(())
+    }
+
     #[test]
     fn replay_updates_pending_and_keeps_history() -> Result<()> {
         let mut db = Store::open(":memory:".as_ref())?;
