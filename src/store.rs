@@ -2,7 +2,7 @@
 use crate::{Entry, Snapshot};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -41,19 +41,30 @@ fn create_shared(path: &Path) -> Result<()> {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
+fn schema_version(conn: &Connection) -> Result<usize> {
     let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
         version <= MIGRATIONS.len(),
         "database schema {version} is newer than this Finance build supports ({}), upgrade Finance",
         MIGRATIONS.len()
     );
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-        let tx = conn.transaction()?;
+    Ok(version)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let mut version = schema_version(conn)?;
+    while version < MIGRATIONS.len() {
+        // another process may have migrated while we waited for the write lock
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let index = schema_version(&tx)?;
+        let Some(sql) = MIGRATIONS.get(index) else {
+            break;
+        };
         tx.execute_batch(sql)
             .with_context(|| format!("database migration {} failed", index + 1))?;
         tx.pragma_update(None, "user_version", index + 1)?;
         tx.commit()?;
+        version = index + 1;
     }
     Ok(())
 }
@@ -61,10 +72,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 impl Store {
     /// Open or create the database and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
-        if path != Path::new(":memory:") {
+        let mut conn = if path == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
             create_shared(path)?;
-        }
-        let mut conn = Connection::open(path)?;
+            // only create_shared may create files, so SQLite cannot bypass its mode
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        };
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         migrate(&mut conn)?;
@@ -298,6 +315,32 @@ mod tests {
         Connection::open(&path)?.pragma_update(None, "user_version", MIGRATIONS.len() + 1)?;
         let error = Store::open(&path).err().context("expected an error")?;
         assert!(error.to_string().contains("upgrade Finance"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_cannot_create_a_database_through_a_dangling_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("link.sqlite");
+        let target = dir.path().join("missing.sqlite");
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(Store::open(&path).is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_migration_rolls_back_tables_and_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        let legacy = Connection::open(&path)?;
+        legacy.execute_batch("CREATE TABLE legacy(v TEXT); CREATE INDEX movement ON legacy(v);")?;
+        assert!(Store::open(&path).is_err());
+        assert_eq!(version(&path)?, 0);
+        assert!(!legacy.table_exists(None, "account")?);
+        legacy.execute_batch("DROP INDEX movement;")?;
+        Store::open(&path)?;
+        assert_eq!(version(&path)?, MIGRATIONS.len());
         Ok(())
     }
 
