@@ -227,7 +227,7 @@ pub fn daily(
         provisional: months
             .iter()
             .flat_map(|(_, plan)| &plan.matched)
-            .filter(|e| e.id.starts_with("provisional:"))
+            .filter(|e| e.is_provisional())
             .count(),
         review,
         added: months.iter().map(|(_, plan)| plan.added).sum(),
