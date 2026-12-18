@@ -28,7 +28,7 @@ export FINANCE_CONFIG=/private/budget.toml
 finance-agent --context /private/budget-rules.txt > /private/preview.json
 ```
 
-The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance, jq and Codex CLI. The Nix package supplies jq. Use a dedicated Codex login with no banking credentials. With Codex CLI 0.174.0, initialize it once as the user that runs the review.
+The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance, jq and Codex CLI. The Nix package supplies Bash and jq. Include core utilities, Finance and Codex CLI on the service's `PATH`. Use a dedicated Codex login with no banking credentials. With Codex CLI 0.174.0, initialize it once as the user that runs the review.
 
 ```sh
 umask 077
