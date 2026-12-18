@@ -14,7 +14,7 @@ cargo run -- --config examples/fixture.toml sync --since 2026-03-01
 cargo run -- --config examples/fixture.toml transactions --json
 ```
 
-`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. Add a failing test before implementing a change. Use fake transports and invented data in tests.
+`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. GitHub Actions runs the same checks, the tests on the declared minimum Rust version and `nix flake check`. The build links the SQLite library that pkg-config finds, which Nix supplies. Add a failing test before implementing a change. Use fake transports and invented data in tests.
 
 ## Configuration
 
