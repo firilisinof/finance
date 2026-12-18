@@ -2,6 +2,19 @@ use serde_json::{Value, json};
 use std::fs;
 use std::process::{Command, Output};
 
+/// Writers of fake executables exclude every spawn. On Linux a child forked by
+/// another thread can briefly inherit the open write handle, and executing the
+/// script then fails with ETXTBSY ("Text file busy").
+static SCRIPTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(unix)]
+fn write_script(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _writing = SCRIPTS.write().unwrap_or_else(|e| e.into_inner());
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 struct Sandbox(tempfile::TempDir);
 impl Sandbox {
     fn new() -> Self {
@@ -19,6 +32,7 @@ impl Sandbox {
         Self(dir)
     }
     fn run(&self, args: &[&str]) -> Output {
+        let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         Command::new(env!("CARGO_BIN_EXE_finance"))
             .env_clear()
             // the fake gog needs coreutils from the Nix sandbox
@@ -80,10 +94,9 @@ fn failed_refresh_keeps_data_but_blocks_writes() {
 
 #[cfg(unix)]
 fn fake_sheet(s: &Sandbox) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = s.0.path();
     let script = dir.join("fake-gog");
-    fs::write(
+    write_script(
         &script,
         r#"#!/bin/sh
 set -eu
@@ -95,9 +108,7 @@ case "$2" in
     *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     fs::write(
         dir.join("url"),
         "https://docs.google.com/spreadsheets/d/example/edit",
@@ -225,20 +236,19 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         "Dezembro",
     ][now.month0() as usize];
     let path = dir.join("fake-gog");
-    fs::write(
+    write_script(
         &path,
-        fs::read_to_string(&path)
+        &fs::read_to_string(&path)
             .unwrap()
             .replace("Março 2026", &format!("{name} {}", now.year())),
-    )
-    .unwrap();
+    );
     let mut before: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
     before["values"]
         .as_array_mut()
         .unwrap()
         .push(json!([null, null, null, null, null, null, "=A1", "=A1"]));
     fs::write(dir.join("before"), before.to_string()).unwrap();
-    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"N26","balance":30000,"currency":"EUR","expected_balance":true},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[{"id":"provisional:sample","account":"demo","pending":false,"date":now,"description":"Book","amount":-314}],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
+    let data = json!({"accounts":[{"id":"demo","kind":"bank","name":"N26","balance":30000,"currency":"EUR","expected_balance":true},{"id":"card","kind":"card","name":"example","balance":75000,"currency":"EUR"}],"entries":[{"id":"provisional:sample","account":"demo","pending":false,"date":now,"description":"Book","amount":-315}],"bills":[{"account":"card","due":now,"closed":false,"amount":7000}]});
     fs::write(dir.join("example.json"), data.to_string()).unwrap();
     let config = dir.join("finance.toml");
     let full = format!(
@@ -281,7 +291,38 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     assert_eq!(o.status.code(), Some(3));
     let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(printed["summary"].as_str().unwrap().starts_with("Finance "));
+    assert_eq!(printed["applied"], false);
     assert!(String::from_utf8_lossy(&o.stderr).contains("Telegram"));
+
+    // a delivery failure after the batch must leave a record of the write
+    let serial = (now - "1899-12-30".parse::<chrono::NaiveDate>().unwrap()).num_days();
+    let mut after = before;
+    after["values"][3] = json!([
+        serial,
+        "Book",
+        "Despesa",
+        "Confirmado",
+        3.15,
+        "EUR",
+        "=A1",
+        "=A1"
+    ]);
+    after["values"][4] = json!([
+        serial, "Fatura", "Despesa", "Estimado", 70, "EUR", "=A1", "=A1"
+    ]);
+    fs::write(dir.join("after"), after.to_string()).unwrap();
+    let o = s.run(&["daily", "--apply", "--notify"]);
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(printed["applied"], true);
+    assert_eq!(printed["added"], 2);
+    assert!(dir.join("batch").exists());
+    assert_eq!(s.json(&["daily"])["added"], 0);
 }
 
 #[test]
@@ -294,6 +335,7 @@ fn sync_declines_to_overlap_a_ledger_job() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("already running"));
 }
 
+#[cfg(unix)]
 #[test]
 fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
     use chrono::{Datelike, Local, Months, NaiveDate};
@@ -366,7 +408,7 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
         script.push_str(&format!("*\"{name}\"*) cat {i};;\n"));
     }
     script.push_str("*) exit 2;; esac;;\n*) exit 3;; esac\n");
-    fs::write(dir.join("fake-gog"), script).unwrap();
+    write_script(&dir.join("fake-gog"), &script);
     fs::write(dir.join("metadata"), json!({"sheets":tabs}).to_string()).unwrap();
     fs::write(dir.join("example.json"),json!({"accounts":[{"id":"demo","kind":"bank","name":"Example","balance":10000,"currency":"EUR"}],"entries":[],"bills":[]}).to_string()).unwrap();
     let config = dir.join("finance.toml");

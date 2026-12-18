@@ -2,6 +2,8 @@
 name = "finance"
 version = "0.1.0"
 edition = "2024"
+# File::try_lock is the newest API in use
+rust-version = "1.89"
 publish = false
 description = "Reconcile bank accounts with a manually curated monthly budget"
 
@@ -11,7 +13,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+# link the SQLite that Nix supplies through pkg-config, so security updates reach the binary
+rusqlite = "0.37"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
@@ -19,3 +22,10 @@ toml = "0.9"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

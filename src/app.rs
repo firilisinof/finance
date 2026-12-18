@@ -102,7 +102,7 @@ pub struct Reconciliation {
     pub edits: usize,
     pub added: usize,
     pub updated: usize,
-    pub review: Vec<String>,
+    pub review: Vec<budget::Review>,
     /// Rows that differ from the sheet.
     pub proposed: Vec<Row>,
 }

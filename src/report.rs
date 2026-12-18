@@ -26,7 +26,7 @@ pub struct Daily {
     pub summary: String,
     /// Matched transactions whose bank reference is provisional.
     pub provisional: usize,
-    pub review: BTreeSet<String>,
+    pub review: BTreeSet<budget::Review>,
     pub added: usize,
     pub updated: usize,
     pub applied: bool,
@@ -391,7 +391,16 @@ mod tests {
              Review transactions without a bank reference (2)."
         );
         report.provisional = 0;
-        report.review = ["a", "b"].map(str::to_owned).into();
+        report.review = [0, 1]
+            .map(|index| {
+                budget::Review::rule(
+                    budget::Reason::ReviewedTransferMismatch,
+                    today,
+                    "EUR",
+                    index,
+                )
+            })
+            .into();
         assert_eq!(
             summary(&report, ["Hidden.".to_owned()]),
             "Finance 2026-03-01\n2 items need review. No writes or forecast."
