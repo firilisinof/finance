@@ -1,5 +1,8 @@
 //! Each provider's account list is a full snapshot. Preserve older movements.
-use crate::{Entry, Snapshot};
+use crate::{
+    Entry, Snapshot,
+    budget::{Plan, agent::Link},
+};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -15,10 +18,23 @@ use std::{
 /// Schema migrations in order. `PRAGMA user_version` records how many have run.
 /// Append new files, never edit applied ones. The first is idempotent so that
 /// databases created before versioning adopt it.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001.sql"),
+    include_str!("../migrations/002.sql"),
+];
 
 pub struct Store(Connection);
-pub type History = BTreeMap<(String, String), Entry>;
+#[derive(Clone, Default)]
+pub struct History {
+    pub(crate) applied: BTreeMap<(String, String), Entry>,
+    pub(crate) links: Vec<Link>,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn many<T: DeserializeOwned>(conn: &Connection, sql: &str) -> Result<Vec<T>> {
     let mut stmt = conn.prepare(sql)?;
@@ -218,17 +234,26 @@ impl Store {
         Ok(result)
     }
     pub fn history(&self) -> Result<History> {
-        Ok(many::<Entry>(&self.0, "SELECT body FROM applied")?
-            .into_iter()
-            .map(|e| ((e.account.clone(), e.id.clone()), e))
-            .collect())
+        Ok(History {
+            applied: many::<Entry>(&self.0, "SELECT body FROM applied")?
+                .into_iter()
+                .map(|e| ((e.account.clone(), e.id.clone()), e))
+                .collect(),
+            links: many(&self.0, "SELECT body FROM agent_link ORDER BY id")?,
+        })
     }
-    pub fn record(&mut self, matched: &[Entry]) -> Result<()> {
+    pub(crate) fn record(&mut self, plan: &Plan) -> Result<()> {
         let tx = self.0.transaction()?;
-        for e in matched {
+        for e in &plan.matched {
             tx.execute(
                 "INSERT OR IGNORE INTO applied VALUES (?1,?2,?3)",
                 params![e.account, e.id, serde_json::to_string(e)?],
+            )?;
+        }
+        for link in &plan.links {
+            tx.execute(
+                "INSERT INTO agent_link(body) VALUES (?1)",
+                [serde_json::to_string(link)?],
             )?;
         }
         tx.commit()?;

@@ -15,10 +15,15 @@ rustPlatform.buildRustPackage {
       ./src
       ./migrations
       ./tests
+      ./scripts
     ];
   };
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ sqlite ];
+  postInstall = ''
+    install -Dm755 scripts/finance-agent "$out/bin/finance-agent"
+    patchShebangs "$out/bin/finance-agent"
+  '';
   cargoLock.lockFile = ./Cargo.lock;
   meta = {
     description = "Personal bank imports and cash flow forecasts";

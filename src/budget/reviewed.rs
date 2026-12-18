@@ -1,9 +1,9 @@
 use super::{Budget, Kind, Plan, Reason, Review, Row, Snapshot};
 use chrono::NaiveDate;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reviewed {
     date: NaiveDate,
@@ -12,7 +12,7 @@ pub struct Reviewed {
     action: Action,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Transfer {
@@ -29,14 +29,14 @@ enum Action {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     reference: Reference,
     label: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
     account: String,

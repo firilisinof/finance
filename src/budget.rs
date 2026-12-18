@@ -4,14 +4,17 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(crate) mod agent;
 mod review;
 mod reviewed;
 pub use review::{Reason, Review};
 pub use reviewed::Reviewed;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Budget {
+    /// Exact sheet-minus-bank discrepancies acknowledged by the operator for one day.
+    pub accepted_difference: BTreeMap<NaiveDate, BTreeMap<String, i64>>,
     pub cash: BTreeMap<String, i64>,
     pub sheet_cash: Option<SheetCash>,
     pub reserve: BTreeMap<String, i64>,
@@ -22,7 +25,7 @@ pub struct Budget {
     pub card_labels: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SheetCash {
     pub from: NaiveDate,
@@ -73,11 +76,13 @@ impl Budget {
     }
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct Plan {
     pub rows: Vec<Row>,
     pub review: Vec<Review>,
     pub matched: Vec<Entry>,
+    #[serde(skip)]
+    pub(crate) links: Vec<agent::Link>,
     pub added: usize,
     pub updated: usize,
 }
@@ -193,24 +198,15 @@ pub fn plan(
     history: &History,
 ) -> Result<Plan> {
     ensure!(from <= until, "invalid reconciliation window");
-    let mut p = Plan {
-        rows: old.to_vec(),
-        ..Plan::default()
-    };
-    let mut used = std::collections::HashSet::new();
-    let (claimed, financed) = reviewed::resolve(s, b, from, until, &mut p, &mut used);
-    for e in s
-        .entries
-        .iter()
-        .filter(|e| !e.pending && (from..=until).contains(&e.date))
-    {
-        if claimed.contains(&(e.account.as_str(), e.id.as_str())) {
-            continue;
-        }
+    let agent::Work {
+        mut plan,
+        mut used,
+        financed,
+        entries,
+    } = agent::prepare(s, old, b, from, until, history)?;
+    let p = &mut plan;
+    for e in entries {
         let a = account(s, &e.account)?;
-        if a.kind != Kind::Bank || b.exclude_accounts.contains(&a.id) {
-            continue;
-        }
         let currency = &a.currency;
         let name = label(b, e);
         let issue = |reason| Review::entry(reason, e, currency);
@@ -250,7 +246,7 @@ pub fn plan(
             }
             continue;
         }
-        let prior = history.get(&(e.account.clone(), e.id.clone()));
+        let prior = history.applied.get(&(e.account.clone(), e.id.clone()));
         if prior.is_some_and(|x| x.amount != e.amount || x.date != e.date) {
             p.review.push(issue(Reason::ChangedAfterApply));
             continue;
@@ -333,6 +329,17 @@ pub fn plan(
         }
         p.matched.push(e.clone());
     }
+    finish(s, b, from, until, plan, &financed)
+}
+
+fn finish(
+    s: &Snapshot,
+    b: &Budget,
+    from: NaiveDate,
+    until: NaiveDate,
+    mut p: Plan,
+    financed: &std::collections::HashSet<usize>,
+) -> Result<Plan> {
     for card in s.accounts.iter().filter(|a| a.kind == Kind::Card) {
         if s.entries.iter().any(|e| {
             e.account == card.id
@@ -888,7 +895,9 @@ mod tests {
             &History::new(),
         )?;
         assert_eq!(p.rows, vec![old.clone()]);
-        let hist = History::from([(("a".into(), "1".into()), s.entries[0].clone())]);
+        let mut hist = History::new();
+        hist.applied
+            .insert(("a".into(), "1".into()), s.entries[0].clone());
         s.entries[0].amount = -1510;
         let p = plan(
             &s,

@@ -402,3 +402,237 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
     );
     assert!(!dir.join("batch").exists());
 }
+
+#[cfg(unix)]
+fn agent_sandbox() -> Sandbox {
+    let s = Sandbox::new();
+    fake_sheet(&s);
+    let today = chrono::Local::now().date_naive();
+    let dir = s.0.path();
+    let path = dir.join("fake-gog");
+    write_script(
+        &path,
+        &fs::read_to_string(&path)
+            .unwrap()
+            .replace("Março 2026", &finance::sheets::tab_title(today))
+            .replace("get) if",r#"get) case "$4" in *E11:F12) echo '{"values":[[0,"BRL"],[304.12,"EUR"]]}'; exit 0;; esac; if"#),
+    );
+    let data = json!({
+        "accounts":[{"id":"private-account","kind":"bank","name":"Example","currency":"EUR","balance":30000}],
+        "entries":[{"id":"private-entry","account":"private-account","pending":false,"date":today,"description":"Lunch","amount":-412}],
+        "bills":[]
+    });
+    fs::write(dir.join("example.json"), data.to_string()).unwrap();
+    let mut after: Value = serde_json::from_slice(&fs::read(dir.join("after")).unwrap()).unwrap();
+    after["values"][3][0] =
+        json!((today - "1899-12-30".parse::<chrono::NaiveDate>().unwrap()).num_days());
+    fs::write(dir.join("after"), after.to_string()).unwrap();
+    let path = dir.join("finance.toml");
+    fs::write(
+        &path,
+        format!("require_agent=true\n{}", fs::read_to_string(&path).unwrap()),
+    )
+    .unwrap();
+    s.json(&["sync"]);
+    s
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_must_decide_before_any_write_and_replay_is_safe() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    for cmd in ["daily", "reconcile"] {
+        assert!(!s.run(&[cmd, "--apply"]).status.success());
+    }
+    let packet = s.json(&["propose"]);
+    assert!(!packet.to_string().contains("private-"));
+    let month = &packet["months"][0];
+    assert_eq!(month["entries"][0]["amount"], -412);
+    assert_eq!(month["suggestions"][0]["description"], "Lunch");
+    let path = dir.join("decision.json");
+    let args = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let mut decision = json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":month["month"],"decisions":[]}]});
+    fs::write(&path, decision.to_string()).unwrap();
+    assert!(!s.run(&args).status.success());
+    decision["months"][0]["decisions"] = json!([{"action":"post","entry":0}]);
+    fs::write(&path, decision.to_string()).unwrap();
+    assert_eq!(s.json(&args[..3])["added"], 1);
+    assert!(!dir.join("batch").exists());
+    assert_eq!(s.json(&args)["applied"], true);
+    assert!(dir.join("batch").exists());
+    assert!(!s.run(&args).status.success());
+    let again = s.json(&["propose"]);
+    assert_eq!(again["months"][0]["entries"], json!([]));
+    decision["snapshot"] = again["snapshot"].clone();
+    decision["months"][0]["decisions"] = json!([]);
+    fs::write(&path, decision.to_string()).unwrap();
+    assert_eq!(s.json(&args)["added"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_and_changed_proposals_cannot_write() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let packet = s.json(&["propose"]);
+    let path = dir.join("decision.json");
+    let args = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    fs::write(
+        &path,
+        json!({"snapshot":packet["snapshot"],"action":"defer","question":"Which payment is this?"})
+            .to_string(),
+    )
+    .unwrap();
+    let pending = s.json(&args);
+    assert_eq!(pending["applied"], false);
+    assert_eq!(pending["question"], "Which payment is this?");
+    fs::write(&path,json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[{"action":"post","entry":0}]}]}).to_string()).unwrap();
+    let before = dir.join("before");
+    fs::write(
+        &before,
+        fs::read_to_string(&before).unwrap().replace("=A1", "=B1"),
+    )
+    .unwrap();
+    let out = s.run(&args);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stale"));
+    assert!(!dir.join("batch").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
+    use std::os::unix::fs::symlink;
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    symlink(env!("CARGO_BIN_EXE_finance"), dir.join("finance")).unwrap();
+    let snapshot = s.json(&["propose"])["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(dir.join("notes"), "Review the combined deposit").unwrap();
+    let runner = || {
+        let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+        Command::new("bash")
+            .arg("scripts/finance-agent")
+            .arg("--context")
+            .arg(dir.join("notes"))
+            .arg("--apply")
+            .env_clear()
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("FINANCE_CONFIG", dir.join("finance.toml"))
+            .output()
+            .unwrap()
+    };
+    write_script(
+        &dir.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+test -z "${{FINANCE_CONFIG:-}}"
+while test "$1" != "--output-last-message"; do shift; done
+cat >"$HOME/model-input"
+echo 'model diagnostics' >&2
+echo 'not JSON'
+echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"$2"
+"#
+        ),
+    );
+    let out = runner();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["question"],
+        "Which month?"
+    );
+    let prompt = fs::read_to_string(dir.join("model-input")).unwrap();
+    assert!(prompt.contains("Review the combined deposit") && prompt.contains(&snapshot));
+    assert!(!prompt.contains("private-entry"));
+    write_script(
+        &dir.join("codex"),
+        "#!/bin/sh\necho 'sensitive text' >&2\nexit 8\n",
+    );
+    let out = runner();
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive text"));
+    assert!(!dir.join("batch").exists());
+    assert!(
+        !fs::read_dir(dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_type().unwrap().is_dir())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_untrusted_decision_fields_without_echoing_them() {
+    let s = agent_sandbox();
+    let packet = s.json(&["propose"]);
+    let path = s.0.path().join("decision.json");
+    let args = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    for invalid in [
+        json!({"action":"post","entry":0,"amount":42}),
+        json!({"action":"sensitive-value"}),
+        json!({"action":"delete","row":0}),
+    ] {
+        let choice = json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[invalid]}]});
+        fs::write(&path, choice.to_string()).unwrap();
+        let out = s.run(&args);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive-value"));
+    }
+    assert!(!s.0.path().join("batch").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn the_agent_must_account_for_a_balance_gap_before_writing() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let script = dir.join("fake-gog");
+    let text = fs::read_to_string(&script).unwrap();
+    write_script(&script, &text.replace("304.12", "304.18"));
+    let packet = s.json(&["propose"]);
+    assert_eq!(packet["difference_before"]["EUR"], 418);
+    let path = dir.join("decision.json");
+    let args = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let mut choice = json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[{"action":"post","entry":0}]}]});
+    fs::write(&path, choice.to_string()).unwrap();
+    assert!(!s.run(&args).status.success());
+    assert!(!dir.join("batch").exists());
+    choice["expected_difference"] = json!({"EUR":6});
+    fs::write(&path, choice.to_string()).unwrap();
+    assert!(!s.run(&args).status.success());
+    assert!(!dir.join("batch").exists());
+    choice
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_difference");
+    let config = dir.join("finance.toml");
+    let today = chrono::Local::now().date_naive();
+    let prior = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{prior}\n[budget.accepted_difference]\n'{today}' = {{ EUR = 6 }}\n"),
+    )
+    .unwrap();
+    fs::write(&path, choice.to_string()).unwrap();
+    assert!(!s.run(&args).status.success());
+    let fresh = s.json(&["propose"]);
+    assert_eq!(fresh["accepted_difference"]["EUR"], 6);
+    choice["snapshot"] = fresh["snapshot"].clone();
+    fs::write(&path, choice.to_string()).unwrap();
+    let applied = s.json(&args);
+    assert_eq!(applied["difference_after"]["EUR"], 6);
+    assert_eq!(applied["applied"], true);
+}

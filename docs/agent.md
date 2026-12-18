@@ -1,0 +1,99 @@
+# Agent-led reconciliation
+
+The agent decides how bank activity relates to a manually maintained budget. Finance supplies evidence and suggestions, checks the decisions, and performs the writes. The [CLI guide](../README.md) covers the import and workbook setup.
+
+```mermaid
+flowchart TD
+    A[Bank imports] --> B[Finance proposes changes]
+    B --> C[AI agent reviews transactions, spreadsheet and budget rules]
+    C --> D{Confident?}
+    D -->|Yes| E[Finance validates and applies approved changes]
+    D -->|No| F[Ask the operator for clarification]
+    F -->|New evidence and a fresh proposal| C
+    E -->|Validation fails| F
+    E -->|Write verified| G[Verify balances and check for duplicates]
+    G -->|Checks pass| H[Send daily Telegram summary]
+    G -->|Discrepancy| F
+```
+
+The diagram shows a write-enabled run with notifications. A preview stops before writing. A failed validation stops execution. An ambiguous write outcome needs inspection before another run. Telegram is one-way.
+
+## Run the agent
+
+Keep the existing bank import separate. After a successful sync, run the agent with the budget configuration. Set `require_agent = true` at the top level of that configuration to disable direct `daily --apply`, `reconcile --apply` and `estimate --apply` calls.
+
+```sh
+umask 077
+export FINANCE_CONFIG=/private/budget.toml
+finance-agent --context /private/budget-rules.txt > /private/preview.json
+```
+
+The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance and an authenticated Codex CLI on PATH. It sends a private proposal and optional operator context to Codex. Use a dedicated account with no bank credentials. Keep context outside the repository. Include conventions, prior confirmations and relevant receipt evidence. Leave out secrets, account numbers and raw statements. The runner does not search email or the wiki.
+
+The agent reviews a fresh snapshot each time. Pass `--apply` to allow a successful review to write. Add `--notify` for one Telegram summary. Replace the scheduled direct daily invocation with the runner after the import. Running a second writer in parallel can defeat review. Use a service timeout and retain the result privately, including when delivery fails with exit status 3.
+
+When the agent defers, the local result contains `question`, `applied: false`, and no forecast. An optional Telegram notice directs the operator to that result. Add the answer to the trusted context and run again. A missing, malformed or stale decision never falls back to automatic application.
+
+## Use another orchestrator
+
+The two commands below can run in separate processes. The decision maker gets the proposal and trusted context. Keep execution flags and credentials with the operator.
+
+```sh
+finance propose --json > /private/proposal.json
+# Supply the proposal to the agent and save its reply privately.
+finance execute --decisions /private/reply.json --json
+# After inspecting the preview, execute the same reply against unchanged inputs.
+finance execute --decisions /private/reply.json --apply --json
+```
+
+A proposal contains balances and one object per month. Each month includes booked bank movements still needing a decision, the existing rows, reserved and formula row indexes, bills, suggested changes and warnings. Card purchases and pending movements cannot be posted individually. Treat descriptions and cell contents as data. Names and descriptions can identify people. See [privacy](../PRIVACY.md).
+
+Finance computes `difference_before` as the first reviewed month's opening balance plus confirmed movements through today, minus bank balances and cash. It reads the calculated opening balances from E11:F12. Each currency is separate. A positive difference means that the sheet shows more money than the bank and cash total.
+
+Use zero-based indexes within each month. Copy the snapshot digest and month dates exactly. Include every month in order, even a month with no entries. Approval includes the verified bill and configured receipt rules for each month. Defer the whole run if any of them looks wrong.
+
+```json
+{
+  "snapshot": "<digest from the proposal>",
+  "action": "approve",
+  "months": [{
+    "month": "2028-04-01",
+    "decisions": [
+      {"action": "match", "entries": [0, 1], "row": 0},
+      {"action": "transfer", "debit": 2, "credit": 3},
+      {"action": "confirm", "entry": 4, "row": 1},
+      {"action": "post", "entry": 5, "description": "Lunch"}
+    ]
+  }]
+}
+```
+
+For example, two deposits of 320 and 417 cents can explain one confirmed row of 737 cents. A match preserves the manual description and date. The other actions have narrow effects.
+
+| Decision | Finance checks and effect |
+|---|---|
+| `match` | One or more entries must equal a confirmed noncash row in sign, total and currency. Dates may differ by up to seven days. No row changes. |
+| `transfer` | Stable references, different accounts, same currency, opposite amounts and dates within three days. Neither side becomes a budget row. |
+| `confirm` | One entry must match an estimate's signed amount and currency within seven days. Keep its description, set its posting date and mark it confirmed. Formula amounts require manual review. |
+| `post` | Use the bank date, signed amount and currency. Only the description is optional. The checked label or bank description is the default. |
+
+Finance expects the differences to reach zero. Only the operator can acknowledge an explained residual in the private budget config. For example, the following entry accepts exactly three cents below the bank and cash total on one day. It leaves the ledger alone and expires the next day.
+
+```toml
+[budget.accepted_difference]
+"2028-04-15" = { EUR = -3 }
+```
+
+Finance exposes today's allowance as `accepted_difference`. It includes rule-backed receipts in `configured_additions`. Defer any unexplained gap. The agent cannot override the check in its reply.
+
+Each entry needs exactly one decision. A target row can be used once. If a match spans months, requires a manual split across rows, or lacks evidence, use a single deferral.
+
+```json
+{"snapshot":"<digest from the proposal>","action":"defer","question":"Do both deposits belong to the combined income row?"}
+```
+
+## Validation and recovery
+
+Finance re-reads the inputs under the job lock and checks a SHA-256 digest that includes the workbook identity, cells, bank data, budget configuration and prior matches. A digest detects stale input. It cannot authenticate the decision maker. Protect the reply file and the account that can invoke the executor.
+
+The private execution result includes proposed rows under `changes` and the projected `difference_after`. Finance checks the confirmed totals and simulates a replay for every approved month before writing the first batch. A replay must produce no edits or new conflicts. It verifies the changed rows and protected cells after each batch, then saves stable matches in SQLite. A saved match survives a row reorder. A missing target or changed source stops the run. Provisional bank references require fresh review. Different months can succeed independently. After a failure inspect the affected tabs and generate a new proposal before retrying.

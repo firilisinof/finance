@@ -115,6 +115,10 @@ pub fn reconcile(
     month: Option<NaiveDate>,
     apply: bool,
 ) -> Result<Reconciliation> {
+    ensure!(
+        !apply || !conf.require_agent,
+        "agent decisions required, use finance execute"
+    );
     require_fresh(store, today)?;
     let start = month
         .unwrap_or(today)
@@ -141,7 +145,7 @@ pub fn reconcile(
             "review outstanding conflicts with reconcile --dry-run before applying"
         );
         book.apply(&before, &plan.rows)?;
-        store.record(&plan.matched)?;
+        store.record(&plan)?;
     }
     Ok(Reconciliation {
         month: start,

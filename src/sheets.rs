@@ -60,7 +60,7 @@ fn sheet_row(index: usize) -> usize {
     HEADER_ROW + index
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 struct Tab {
     id: u32,
     title: String,
@@ -194,15 +194,25 @@ fn decode(month: NaiveDate, row: &Value, calculated: bool) -> Result<Row> {
     })
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Month {
     pub rows: Vec<Row>,
-    month: NaiveDate,
+    pub(crate) month: NaiveDate,
     book: String,
     tab: Tab,
     // start at the header (row 10), retaining manual formulas for replay
     grid: Value,
     positions: Vec<usize>,
+}
+
+impl Month {
+    pub(crate) fn formula_rows(&self) -> Vec<usize> {
+        self.positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &pos)| self.grid[pos][AMOUNT].is_string().then_some(i))
+            .collect()
+    }
 }
 
 fn blank(v: &Value) -> bool {
@@ -499,6 +509,34 @@ impl<'a> Workbook<'a> {
         self.tabs.keys().copied().collect()
     }
 
+    /// Read calculated carry-in values once at the beginning of the review window.
+    pub(crate) fn opening(&self, month: &Month) -> Result<BTreeMap<String, i64>> {
+        let range = format!("'{}'!E11:F12", month.tab.title);
+        let result = self.config.query(
+            "get",
+            &self.book,
+            &[&range, "--render", "UNFORMATTED_VALUE"],
+        )?;
+        let mut opening = BTreeMap::new();
+        for (index, currency) in ["BRL", "EUR"].iter().enumerate() {
+            let row = &result["values"][index];
+            ensure!(
+                row[1].as_str() == Some(currency),
+                "unexpected carry-in currency for {currency}"
+            );
+            let amount = row[0]
+                .as_f64()
+                .context("missing numeric carry-in balance")?
+                * 100.0;
+            ensure!(
+                amount.abs() < 1e14 && (amount - amount.round()).abs() < 1e-5,
+                "invalid carry-in amount for {currency}"
+            );
+            opening.insert(currency.to_string(), amount.round() as i64);
+        }
+        Ok(opening)
+    }
+
     /// Read a single monthly tab and retain the original cells for conflict detection.
     pub fn read(&self, month: NaiveDate) -> Result<Month> {
         let month = month.with_day(1).context("invalid calendar month")?;
@@ -543,6 +581,14 @@ impl<'a> Workbook<'a> {
         self.read(before.month)
     }
 
+    pub(crate) fn verify_unchanged(&self, before: &Month) -> Result<()> {
+        ensure!(
+            self.recheck(before)? == *before,
+            "monthly tab changed since reconciliation, re-read before applying"
+        );
+        Ok(())
+    }
+
     /// Apply a checked month in one batch. The spreadsheet has no compare-and-swap
     /// operation, so re-read immediately before the batch and verify the outcome.
     pub fn apply(&self, before: &Month, after: &[Row]) -> Result<()> {
@@ -551,10 +597,7 @@ impl<'a> Workbook<'a> {
         if edits.is_empty() {
             return Ok(());
         }
-        ensure!(
-            self.recheck(before)? == *before,
-            "monthly tab changed since reconciliation, re-read before applying"
-        );
+        self.verify_unchanged(before)?;
         let batch: Vec<_> = edits.iter().map(|e| e.request(before.tab.id)).collect();
         let mut child = self
             .config

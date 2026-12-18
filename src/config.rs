@@ -14,6 +14,9 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub database: PathBuf,
+    /// Require explicit decisions for automated ledger writes.
+    #[serde(default)]
+    pub require_agent: bool,
     pub fixture_file: Option<PathBuf>,
     pub enable: Option<enable::Config>,
     pub pluggy: Option<pluggy::Config>,
