@@ -4,7 +4,9 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod review;
 mod reviewed;
+pub use review::{Reason, Review};
 pub use reviewed::Reviewed;
 
 #[derive(Default, Deserialize)]
@@ -74,7 +76,7 @@ impl Budget {
 #[derive(Debug, Serialize, Default)]
 pub struct Plan {
     pub rows: Vec<Row>,
-    pub review: Vec<String>,
+    pub review: Vec<Review>,
     pub matched: Vec<Entry>,
     pub added: usize,
     pub updated: usize,
@@ -211,9 +213,18 @@ pub fn plan(
         }
         let currency = &a.currency;
         let name = label(b, e);
-        let issue = || format!("{} {} {} needs review", e.date, currency, e.amount);
-        if e.amount == 0 || name.is_empty() || b.tagged_cash(currency, name) {
-            p.review.push(issue());
+        let issue = |reason| Review::entry(reason, e, currency);
+        let invalid = if e.amount == 0 {
+            Some(Reason::ZeroAmount)
+        } else if name.is_empty() {
+            Some(Reason::MissingDescription)
+        } else if b.tagged_cash(currency, name) {
+            Some(Reason::CashLabel)
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            p.review.push(issue(reason));
             continue;
         }
         if b.transfers.contains(&e.description) {
@@ -235,13 +246,13 @@ pub fn plan(
                 })
                 .count();
             if pair != 1 {
-                p.review.push(issue());
+                p.review.push(issue(Reason::UnpairedTransfer));
             }
             continue;
         }
         let prior = history.get(&(e.account.clone(), e.id.clone()));
         if prior.is_some_and(|x| x.amount != e.amount || x.date != e.date) {
-            p.review.push(issue());
+            p.review.push(issue(Reason::ChangedAfterApply));
             continue;
         }
         let exact: Vec<_> = old
@@ -268,16 +279,18 @@ pub fn plan(
             if found.is_some_and(|i| used.insert(i)) {
                 p.matched.push(e.clone());
             } else {
-                p.review.push(issue());
+                p.review.push(issue(Reason::AmbiguousConfirmedRow));
             }
             continue;
         }
-        if prior.is_some()
-            || old.iter().any(|r| {
-                !r.estimated && r.currency == *currency && r.date == e.date && r.description == name
-            })
-        {
-            p.review.push(issue());
+        if prior.is_some() {
+            p.review.push(issue(Reason::AppliedRowMissing));
+            continue;
+        }
+        if old.iter().any(|r| {
+            !r.estimated && r.currency == *currency && r.date == e.date && r.description == name
+        }) {
+            p.review.push(issue(Reason::ConflictingConfirmedRow));
             continue;
         }
         let estimates: Vec<_> = old
@@ -291,7 +304,7 @@ pub fn plan(
                 || (!bill && (r.amount != e.amount || (e.date - r.date).num_days().abs() > 7))
                 || r.amount.signum() != e.amount.signum()
             {
-                p.review.push(issue());
+                p.review.push(issue(Reason::EstimateMismatch));
                 continue;
             }
             p.rows[*i] = Row {
@@ -306,7 +319,7 @@ pub fn plan(
                 .iter()
                 .any(|r| r.currency == *currency && r.amount == e.amount && r.date == e.date)
         {
-            p.review.push(issue());
+            p.review.push(issue(Reason::AmbiguousEstimate));
             continue;
         } else {
             p.rows.push(Row {
@@ -329,7 +342,7 @@ pub fn plan(
                 })
         }) {
             p.review
-                .push(format!("{} card has unassigned pending charges", card.name));
+                .push(Review::card(Reason::UnassignedCardCharges, card));
         }
     }
     for (i, bill) in s.bills.iter().enumerate() {
@@ -338,12 +351,12 @@ pub fn plan(
         }
         if bill.needs_review {
             p.review
-                .push(format!("{} statement total needs verification", bill.due));
+                .push(Review::bill(Reason::UnverifiedStatement, bill));
             continue;
         }
         let a = account(s, &bill.account)?;
         let Some(name) = b.card_labels.get(&bill.account) else {
-            p.review.push(format!("{} unmapped card", bill.due));
+            p.review.push(Review::bill(Reason::UnmappedCard, bill));
             continue;
         };
         let indices: Vec<_> = p
@@ -357,7 +370,7 @@ pub fn plan(
         match indices.as_slice() {
             [i] if !p.rows[*i].estimated => {
                 if bill.closed && p.rows[*i].amount != value {
-                    p.review.push(format!("{} paid amount differs", bill.due));
+                    p.review.push(Review::bill(Reason::PaidAmountDiffers, bill));
                 }
             }
             [i] if value < 0 => {
@@ -378,9 +391,7 @@ pub fn plan(
                 });
                 p.added += 1;
             }
-            _ => p
-                .review
-                .push(format!("{} ambiguous or empty bill", bill.due)),
+            _ => p.review.push(Review::bill(Reason::AmbiguousBill, bill)),
         }
     }
     p.rows.sort_by_key(|r| std::cmp::Reverse(r.date));
@@ -427,6 +438,10 @@ mod tests {
     fn sheet_budget() -> Budget {
         toml::from_str(r#"sheet_cash = { from = "2026-01-02", currency = "EUR", label = "Cash" }"#)
             .unwrap()
+    }
+
+    fn reasons(p: &Plan) -> Vec<Reason> {
+        p.review.iter().map(|r| r.reason).collect()
     }
 
     fn confirmed(d: u32, name: &str, amount: i64) -> Row {
@@ -480,11 +495,11 @@ mod tests {
         let old = [confirmed(4, "Shopping (cash)", -1500)];
         let p = plan(&s, &old, &b, day(1), day(31), &History::new())?;
         assert!(p.matched.is_empty());
-        assert_eq!(p.review.len(), 1);
+        assert_eq!(reasons(&p), [Reason::AmbiguousEstimate]);
         s.entries[0].description = "Fake (Cash)".into();
         let p = plan(&s, &[], &b, day(1), day(31), &History::new())?;
         assert!(p.rows.is_empty());
-        assert_eq!(p.review.len(), 1);
+        assert_eq!(reasons(&p), [Reason::CashLabel]);
         Ok(())
     }
 
@@ -766,6 +781,98 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn identical_looking_conflicts_are_counted_per_transaction() -> Result<()> {
+        let mut s = sample();
+        s.entries.push(Entry {
+            id: "2".into(),
+            ..s.entries[0].clone()
+        });
+        let old = [row(4, "Gym", -1500), row(4, "Gym", -1500)];
+        let b = Budget::default();
+        let p = plan(&s, &old, &b, day(1), day(31), &History::new())?;
+        assert_eq!(reasons(&p), [Reason::AmbiguousEstimate; 2]);
+        let unique: std::collections::BTreeSet<_> = p.review.iter().collect();
+        assert_eq!(
+            unique.len(),
+            2,
+            "a set of reviews must keep both transactions"
+        );
+        let first = &p.review[0];
+        assert_eq!(
+            (first.account.as_deref(), first.entry.as_deref()),
+            (Some("a"), Some("1"))
+        );
+        assert_eq!(first.to_string(), "2026-01-04 EUR -1500 ambiguous estimate");
+        let json = serde_json::to_value(first)?;
+        assert_eq!(json["reason"], "ambiguous_estimate");
+        assert_eq!(json["amount"], -1500);
+        Ok(())
+    }
+    #[test]
+    fn distinct_failed_rules_on_the_same_day_are_counted_separately() -> Result<()> {
+        let b: Budget = toml::from_str(
+            r#"
+            [[reviewed]]
+            date="2025-12-22"
+            currency="EUR"
+            amount=500
+            action.receipts=[]
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.transfer.debit={account="a", id="1"}
+            action.transfer.credit={account="b", id="1"}
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.transfer.debit={account="a", id="2"}
+            action.transfer.credit={account="b", id="2"}
+            "#,
+        )?;
+        let p = plan(&sample(), &[], &b, day(1), day(31), &History::new())?;
+        assert_eq!(reasons(&p), [Reason::ReviewedTransferMismatch; 2]);
+        let items: std::collections::BTreeSet<_> = p.review.iter().collect();
+        assert_eq!(items.len(), 2);
+        let json = serde_json::to_value(items)?;
+        assert_eq!(json[0]["rule"], 2);
+        assert_eq!(json[1]["rule"], 3);
+        Ok(())
+    }
+    #[test]
+    fn repeated_card_check_collapses_across_months() -> Result<()> {
+        let mut s = sample();
+        s.accounts.push(Account {
+            id: "cc".into(),
+            kind: Kind::Card,
+            ..s.accounts[0].clone()
+        });
+        s.entries = vec![Entry {
+            account: "cc".into(),
+            pending: true,
+            ..s.entries[0].clone()
+        }];
+        let b = Budget::default();
+        let january = plan(&s, &[], &b, day(1), day(31), &History::new())?;
+        let february = plan(
+            &s,
+            &[],
+            &b,
+            "2026-02-01".parse()?,
+            "2026-02-28".parse()?,
+            &History::new(),
+        )?;
+        let all: std::collections::BTreeSet<_> =
+            january.review.iter().chain(&february.review).collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all.first().unwrap().to_string(),
+            "card has unassigned pending charges"
+        );
+        Ok(())
+    }
+    #[test]
     fn manual_description_and_amount_conflicts_are_preserved() -> Result<()> {
         let mut s = sample();
         let old = Row {
@@ -792,7 +899,7 @@ mod tests {
             &hist,
         )?;
         assert_eq!(p.rows, vec![old]);
-        assert!(!p.review.is_empty());
+        assert_eq!(reasons(&p), [Reason::ChangedAfterApply]);
         Ok(())
     }
 }
@@ -830,6 +937,8 @@ mod coverage {
         )
         .unwrap();
         assert_eq!(p.review.len(), 1);
+        assert_eq!(p.review[0].reason, Reason::UnassignedCardCharges);
+        assert_eq!(p.review[0].account.as_deref(), Some("cc"));
     }
     #[test]
     fn incomplete_transfer_and_new_description_held() {
@@ -865,6 +974,7 @@ mod coverage {
         )
         .unwrap();
         assert_eq!(p.review.len(), 1);
+        assert_eq!(p.review[0].reason, Reason::UnpairedTransfer);
         assert!(p.rows.is_empty());
     }
 }

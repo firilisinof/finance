@@ -49,31 +49,41 @@ fn purchase() -> Value {
 }
 
 #[test]
+fn provider_ids_cannot_be_mistaken_for_provisional_entries() {
+    let card = account("sample", &account_json()).unwrap();
+    let mut tx = purchase();
+    tx["id"] = json!("provisional:private-id");
+    tx["status"] = json!("POSTED");
+    let error = transaction(&card, "a1", &tx).unwrap_err();
+    assert_eq!(error.to_string(), "reserved Pluggy transaction ID");
+}
+
+#[test]
 fn card_and_bank_signs_and_foreign_currency() {
     let mut raw = account_json();
     let card = account("sample", &raw).unwrap();
     assert_eq!(card.id, "pluggy:sample:a1");
     assert_eq!(card.kind, Kind::Card);
     let mut tx = purchase();
-    let charge = transaction(&card, &tx).unwrap();
+    let charge = transaction(&card, "a1", &tx).unwrap();
     assert!(charge.pending);
     assert_eq!(charge.amount, -4255);
     assert_eq!(charge.bill_month.as_deref(), Some("2026-03"));
     tx["amount"] = json!(-10.22);
-    assert_eq!(transaction(&card, &tx).unwrap().amount, 1022);
+    assert_eq!(transaction(&card, "a1", &tx).unwrap().amount, 1022);
     raw["type"] = json!("BANK");
     raw["subtype"] = json!("CHECKING_ACCOUNT");
     let bank = account("sample", &raw).unwrap();
     tx["status"] = json!("POSTED");
-    let entry = transaction(&bank, &tx).unwrap();
+    let entry = transaction(&bank, "a1", &tx).unwrap();
     assert!(!entry.pending);
     assert_eq!(entry.amount, -1022);
     tx["currencyCode"] = json!("USD");
-    assert!(transaction(&bank, &tx).is_err());
+    assert!(transaction(&bank, "a1", &tx).is_err());
     tx["amountInAccountCurrency"] = json!(-53.11);
-    assert_eq!(transaction(&bank, &tx).unwrap().amount, -5311);
+    assert_eq!(transaction(&bank, "a1", &tx).unwrap().amount, -5311);
     tx["accountId"] = json!("different");
-    assert!(transaction(&bank, &tx).is_err());
+    assert!(transaction(&bank, "a1", &tx).is_err());
 }
 
 #[test]
@@ -81,7 +91,7 @@ fn invoices_use_exact_totals_and_keep_pending_charges_separate() {
     let raw = account_json();
     let card = account("sample", &raw).unwrap();
     let closed = json!({"dueDate":"2026-03-10T00:00:00Z","totalAmount":98.64,"totalAmountCurrencyCode":"BRL"});
-    let pending = transaction(&card, &purchase()).unwrap();
+    let pending = transaction(&card, "a1", &purchase()).unwrap();
     let mut next = pending.clone();
     next.bill_month = Some("2026-04".into());
     let mut credit = next.clone();
@@ -113,7 +123,7 @@ fn used_credit_limit_never_substitutes_for_card_invoice() {
     let mut raw = account_json();
     raw["balance"] = json!(9876.54);
     let card = account("sample", &raw).unwrap();
-    let charge = transaction(&card, &purchase()).unwrap();
+    let charge = transaction(&card, "a1", &purchase()).unwrap();
     let mut installment = charge.clone();
     installment.id = "next".into();
     installment.bill_month = Some("2026-04".into());

@@ -1,4 +1,4 @@
-use super::{Budget, Kind, Plan, Row, Snapshot};
+use super::{Budget, Kind, Plan, Reason, Review, Row, Snapshot};
 use chrono::NaiveDate;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -71,10 +71,11 @@ pub(super) fn resolve<'a>(
 ) -> (HashSet<Key<'a>>, HashSet<usize>) {
     let mut financed = HashSet::new();
     let mut claimed = HashSet::new();
-    for rule in b
+    for (index, rule) in b
         .reviewed
         .iter()
-        .filter(|r| (from..=until).contains(&r.date))
+        .enumerate()
+        .filter(|(_, r)| (from..=until).contains(&r.date))
     {
         let mut verify = |r: &'a Reference, signed: i64| {
             let unique = claimed.insert(r.key());
@@ -86,7 +87,7 @@ pub(super) fn resolve<'a>(
             (unique
                 && found.next().is_none()
                 && !e.pending
-                && !e.id.starts_with("provisional:")
+                && !e.is_provisional()
                 && e.date == rule.date
                 && e.amount == signed
                 && rule.amount > 0
@@ -101,8 +102,12 @@ pub(super) fn resolve<'a>(
                 let sent = rule.amount.checked_neg().and_then(|n| verify(debit, n));
                 let received = verify(credit, rule.amount);
                 if debit.account == credit.account || sent.is_none() || received.is_none() {
-                    p.review
-                        .push(format!("{} reviewed transfer no longer matches", rule.date));
+                    p.review.push(Review::rule(
+                        Reason::ReviewedTransferMismatch,
+                        rule.date,
+                        &rule.currency,
+                        index,
+                    ));
                 }
             }
             Action::FinancedBill {
@@ -150,8 +155,11 @@ pub(super) fn resolve<'a>(
                 {
                     p.matched.push(e.clone());
                 } else {
-                    p.review.push(format!(
-                        "{due} financed statement or payment needs verification"
+                    p.review.push(Review::rule(
+                        Reason::FinancedBillMismatch,
+                        *due,
+                        &rule.currency,
+                        index,
                     ));
                 }
             }
@@ -183,8 +191,12 @@ pub(super) fn resolve<'a>(
                     }
                 }
                 if conflict {
-                    p.review
-                        .push(format!("{} reviewed credits no longer match", rule.date));
+                    p.review.push(Review::rule(
+                        Reason::ReviewedReceiptsMismatch,
+                        rule.date,
+                        &rule.currency,
+                        index,
+                    ));
                     continue;
                 }
                 for receipt in receipts {

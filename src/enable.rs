@@ -26,6 +26,7 @@ pub struct Config {
 }
 
 const HOST: &str = "https://api.enablebanking.com";
+const SERVICE: &str = "Enable Banking";
 
 fn minor(value: &str) -> Result<i64> {
     let unsigned = value.strip_prefix('-').unwrap_or(value);
@@ -129,11 +130,11 @@ fn booked(account: &Account, tx: &Value) -> Result<Option<Entry>> {
     let id = if tx["entry_reference"].is_null() {
         ensure!(has_details, "missing bank reference and remittance");
         let key = serde_json::to_vec(&(&account.id, date, amount, &description))?;
-        format!("provisional:{:x}", Sha256::digest(key))
+        format!("{}{:x}", Entry::PROVISIONAL, Sha256::digest(key))
     } else {
         let reference = field(tx, "entry_reference")?;
         ensure!(
-            !reference.starts_with("provisional:"),
+            !reference.starts_with(Entry::PROVISIONAL),
             "reserved bank reference"
         );
         reference.to_owned()
@@ -182,14 +183,10 @@ fn collect(
         );
         let bank = field(&session["aspsp"], "name")?;
         let refs = list(&session, "accounts_data")?;
-        let mut uids: HashSet<_> = list(&session, "accounts")?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let accounts = list(&session, "accounts")?;
+        let mut uids: HashSet<_> = accounts.iter().filter_map(Value::as_str).collect();
         ensure!(
-            !refs.is_empty()
-                && refs.len() == uids.len()
-                && uids.len() == list(&session, "accounts")?.len(),
+            !refs.is_empty() && refs.len() == uids.len() && uids.len() == accounts.len(),
             "incomplete Enable Banking account list"
         );
         for item in refs {
@@ -284,12 +281,7 @@ impl Api {
             .map_err(|_| anyhow::anyhow!("could not read Enable Banking key"))?;
         let key = EncodingKey::from_rsa_pem(&pem)
             .map_err(|_| anyhow::anyhow!("invalid Enable Banking RSA key"))?;
-        let client = Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
-            .build()
-            .context("Enable Banking client initialization failed")?;
+        let client = crate::http::client(Duration::from_secs(60))?;
         Ok(Self {
             client,
             app_id: cfg.app_id.clone(),
@@ -301,19 +293,11 @@ impl Api {
         let (header, claims) = signature_parts(&self.app_id, Utc::now().timestamp());
         let token = encode(&header, &claims, &self.key)
             .map_err(|_| anyhow::anyhow!("could not sign Enable Banking request"))?;
-        // strip request URLs, private response bodies and session IDs from diagnostics
-        let response = request
+        let request = request
             .bearer_auth(token)
-            .send()
-            .map_err(|_| anyhow::anyhow!("Enable Banking network error"))?;
-        let status = response.status();
-        ensure!(
-            status.is_success(),
-            "Enable Banking failed with HTTP {status}"
-        );
-        response
-            .json()
-            .map_err(|_| anyhow::anyhow!("invalid Enable Banking response"))
+            .build()
+            .map_err(|e| crate::http::failure(SERVICE, &e))?;
+        crate::http::json(SERVICE, &self.client, request)
     }
 }
 
@@ -580,7 +564,7 @@ mod tests {
         tx["entry_reference"] = Value::Null;
         let load = |tx: &Value| import(session(), json!({"transactions":[tx]}), Value::Null);
         let first = load(&tx).unwrap().entries.remove(0);
-        assert!(first.id.starts_with("provisional:"));
+        assert!(first.is_provisional());
         assert!(!first.id.contains("Shop"));
         tx["transaction_id"] = json!("changed");
         assert_eq!(load(&tx).unwrap().entries[0].id, first.id);
