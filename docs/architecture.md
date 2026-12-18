@@ -10,57 +10,66 @@ flowchart LR
     PL[Meu Pluggy] --> S
     FX[JSON fixture] --> S
     S -->|sync| DB[(SQLite store)]
-    DB --> P[budget::plan]
+    DB -->|history| P["budget::plan"]
     SH[Google Sheets via gog] -->|month rows| P
     P -->|rows, review, matches| R[daily / reconcile]
     R -->|apply| SH
-    R -->|matched entries| DB
-    R -->|summary| TG[Telegram]
-    P --> F[budget::forecast]
+    R -->|applied matches| DB
+    R -->|daily plan without blockers| F["budget::forecast"]
+    DB -->|balances| F
+    F --> D[daily / forecast results]
+    R -->|blocked daily report| D
+    D -->|daily with notify| TG[Telegram]
 ```
 
-Two processes share the database. The import process (`finance sync`) holds the bank credentials and only writes SQLite. The budget process (`reconcile`, `estimate`, `daily`, `forecast`) holds the Google login and reads bank data only from SQLite. Neither needs the other's secrets.
+Two processes share the database. The import process (`finance sync`) holds the bank credentials and writes the imported records to SQLite. The budget process (`reconcile`, `estimate`, `daily`, `forecast`) holds the Google login. It reads bank data from SQLite and records matches there after each successful monthly apply. An estimate can run independently of bank data. Neither process needs the other's secrets.
 
 ## Modules
 
 | Module | Responsibility |
 |---|---|
-| `lib.rs` | Shared records: `Account`, `Entry`, `Bill`, `Snapshot` |
-| `enable` | Enable Banking import and the interactive consent flow in `enable::onboard` |
-| `pluggy` | Meu Pluggy import, including card statements and open bills |
-| `store` | SQLite history, refresh state and the record of applied matches |
-| `budget` | Pure planning: match bank entries to ledger rows, find review items, forecast balances |
-| `budget::reviewed` | Rules the operator wrote for transfers, shared receipts and financed bills |
-| `sheets` | Parse and write one monthly tab through the `gog` CLI |
-| `notify` | One-shot Telegram delivery |
-| `main.rs`, `report.rs` | Command-line parsing, locking and the daily report |
+| `main.rs` | Parse CLI arguments, acquire the job lock, dispatch commands and report results |
+| `lib.rs` | Define the shared records `Account`, `Entry`, `Bill` and `Snapshot` |
+| `config` | Load settings, resolve file paths and fetch configured sources |
+| `app` | Check freshness, define the job lock and coordinate sync, reconciliation, estimates and forecasts |
+| `http` | Send HTTPS requests for both providers without redirects or retries and redact transport errors |
+| `enable` | Import from Enable Banking and handle interactive consent in `enable::onboard` |
+| `pluggy` | Import from Meu Pluggy, including card statements and open bills |
+| `store` | Manage schema migrations, history, refresh state and applied matches in SQLite |
+| `budget` | Match entries to ledger rows, identify conflicts and forecast balances without I/O |
+| `budget::review`, `budget::reviewed` | Describe unresolved items and check the operator's rules for transfers, receipts and financed bills |
+| `sheets` | Cache workbook metadata for previews, validate typed edits and verify writes through `gog` |
+| `report` | Prepare the typed daily report and render its plain and Telegram summaries |
+| `notify` | Deliver a single message to Telegram |
 
-`budget` performs no I/O. Providers, the store and `sheets` do. Tests for I/O code inject a fake transport: a closure for Enable Banking, the `Api` trait for Pluggy, a fake `gog` script for Sheets and a closure for Telegram.
+Tests use closures for Enable Banking and Telegram, the `Api` trait for Pluggy and a fake `gog` script for Sheets.
 
 ## Invariants
 
-- **Money.** Amounts are signed `i64` minor units. Inflows are positive and spending negative. Parsing never rounds. A sub-cent value is an error, except for the two documented cases: computed sheet formulas within one ten-millionth of a cent, and BRL statements that the recorded payments corroborate to half a cent.
-- **Currencies.** Only EUR and BRL are accepted, and they are never converted or summed together.
-- **Fail closed.** A provider error, an incomplete page sequence, a changed account set or a stale refresh stops the run. A failed sync keeps the cached history but marks it not ready, and the budget commands refuse to run until the next successful sync on the same calendar day.
-- **IDs.** Account IDs are namespaced by provider (`enable:<hash>:<currency>`, `pluggy:<alias>:<id>`). Transaction IDs are unique per account. When Enable Banking omits the bank reference, the ID is a hash prefixed with `provisional:`, and each refresh rebuilds those entries within its date range.
-- **Review gates writes.** `budget::plan` never guesses. Anything ambiguous becomes a review item, and any review item blocks `daily --apply`, `reconcile --apply` and the forecast.
-- **Sheet edits are narrow.** Finance writes columns A to F only, keeps formulas it can move safely, rewrites a row only when its values change, re-reads the tab immediately before the batch and verifies it afterwards. Google Sheets has no compare-and-swap, so a concurrent edit between the re-read and the batch is still possible.
-- **One job at a time.** Commands that sync or may write take an exclusive lock on `<database>.lock`.
-- **Secrets stay out of diagnostics.** Errors never include URLs, tokens, session IDs, item IDs, response bodies or cell contents. Tests assert this for each provider.
+- **Money.** Amounts are signed `i64` minor units. Inflows are positive and spending negative. Finance allows a tolerance of one ten-millionth of a cent for computed sheet formulas. It accepts a fractional BRL statement for automatic reconciliation only when recorded payments confirm the total to within half a cent. Otherwise it flags the statement for review.
+- **Currencies.** Bank accounts and ledger rows use EUR or BRL. Each currency has its own forecast.
+- **Fail closed.** A provider error, an incomplete page sequence, a changed account set or a stale refresh stops the run. Once a refresh begins, a failure leaves cached history unavailable for reconciliation and forecasts until a successful sync. Rejecting a future start date leaves readiness unchanged.
+- **IDs.** Finance prefixes account IDs by provider (`enable:<hash>:<currency>`, `pluggy:<alias>:<id>`). Transaction IDs are unique per account. When Enable Banking supplies remittance details without a bank reference, the ID is a hash prefixed with `provisional:`, and each refresh rebuilds those entries within its date range.
+- **Review items.** A conflict blocks `reconcile --apply` for the selected month. A conflict in any month of a daily run blocks all its sheet writes and forecasts. A provisional match alone does not block the run.
+- **Sheet edits.** Finance writes only changed rows in columns A to F and keeps formulas it can move safely. It checks the workbook and tab IDs and reads the tab immediately before and after each batch. Google Sheets has no compare-and-swap, so someone can still edit the sheet between the read and the write.
+- **One job at a time.** `sync`, `reconcile`, `estimate`, `daily` and `forecast` take an exclusive lock on `<database>.lock`.
+- **Secrets stay out of diagnostics.** Omit URLs, tokens, session IDs, item IDs, response bodies and cell contents from errors. Keep bank IDs in local reports. If notification fails, the CLI prints the completed report and returns status 3.
 
 ## Dates
 
-"Today" is the local date of the machine running the command. Readiness requires every source to have refreshed on that date, so `sync` and the budget commands must run on the same calendar day in the same time zone.
+"Today" is the local date of the machine running the command. Readiness requires every source to have refreshed on that date, so run `sync` on the same local date as `reconcile`, `daily` or `forecast`.
 
 ## Store layout
 
-Each table keeps the record as JSON in `body`, with the columns needed for keys and pruning alongside it.
+`PRAGMA user_version` tracks completed migrations. Add new SQL files to `MIGRATIONS` in order. Each migration and version increase share a transaction. The first migration also handles unversioned databases.
+
+The `account`, `movement`, `bill` and `applied` tables store records as JSON in `body` alongside columns for keys and pruning. The other two tables store refresh state directly.
 
 | Table | Contents |
 |---|---|
 | `account` | One row per account, tied to the source that first reported it |
-| `movement` | Entries by account and ID. Pending and provisional entries in the refresh window are replaced on each sync |
+| `movement` | Entries by account and ID. Each sync replaces pending and provisional entries in the refresh window and all pending card charges |
 | `bill` | Card statements by account and due date |
 | `refresh` | Last refresh date and window per source |
-| `applied` | Entries already written to the sheet, used to detect later changes |
+| `applied` | Bank entries matched during an apply run, used to detect later changes |
 | `sync_state` | Whether the last sync completed |

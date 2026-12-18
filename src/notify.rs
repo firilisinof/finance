@@ -1,4 +1,4 @@
-//! One-shot delivery of plain-text finance summaries.
+//! One-shot delivery of plain-text and MarkdownV2 finance summaries.
 
 use std::{path::Path, time::Duration};
 
@@ -14,26 +14,74 @@ struct Credentials {
     chat_id: String,
 }
 
+/// Telegram MarkdownV2 with literal input and explicit formatting.
+#[derive(Debug, Default)]
+pub struct Markdown(String);
+
+impl Markdown {
+    /// Append literal text, escaping Telegram's MarkdownV2 metacharacters.
+    pub fn text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if r"\_*[]()~`>#+-=|{}.!".contains(ch) {
+                self.0.push('\\');
+            }
+            self.0.push(ch);
+        }
+    }
+
+    /// Append bold literal text. Leave whitespace-only spans unformatted.
+    pub fn bold(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return self.text(text);
+        }
+        self.0.push('*');
+        self.text(text);
+        self.0.push('*');
+    }
+
+    /// Return the encoded message, including formatting and escapes.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+enum Message<'a> {
+    Plain(&'a str),
+    Markdown(&'a Markdown),
+}
+
 /// Send one nonblank summary (up to 4096 characters) to the configured Telegram chat.
 /// The private JSON file contains `bot_token` and `chat_id` as strings. A timeout can
 /// mean a message was delivered, so callers should check the chat before retrying.
 pub fn send(credentials_file: &Path, summary: &str) -> Result<()> {
-    deliver(credentials_file, summary, |url, body| {
-        let client = Client::builder()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        let response = client.post(url).json(body).send()?;
-        Ok((response.status().as_u16(), response.json()?))
-    })
+    deliver(credentials_file, Message::Plain(summary), post)
+}
+
+/// Send a formatted summary with the same delivery rules as [`send`].
+/// The 4096-character limit includes formatting and escapes.
+pub fn send_markdown(credentials_file: &Path, message: &Markdown) -> Result<()> {
+    deliver(credentials_file, Message::Markdown(message), post)
+}
+
+fn post(url: &str, body: &Value) -> Result<(u16, Value)> {
+    let client = Client::builder()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let response = client.post(url).json(body).send()?;
+    Ok((response.status().as_u16(), response.json()?))
 }
 
 fn deliver(
     path: &Path,
-    text: &str,
+    message: Message<'_>,
     post: impl FnOnce(&str, &Value) -> Result<(u16, Value)>,
 ) -> Result<()> {
+    let text = match message {
+        Message::Plain(text) => text,
+        Message::Markdown(message) => message.as_str(),
+    };
     ensure!(
         !text.trim().is_empty() && text.chars().count() <= 4096,
         "Telegram summary must contain 1 to 4096 characters"
@@ -58,8 +106,14 @@ fn deliver(
         "https://api.telegram.org/bot{}/sendMessage",
         creds.bot_token
     );
-    let body =
-        json!({"chat_id":creds.chat_id,"text":text,"link_preview_options":{"is_disabled":true}});
+    let mut body = json!({
+        "chat_id": creds.chat_id,
+        "text": text,
+        "link_preview_options": {"is_disabled": true}
+    });
+    if matches!(message, Message::Markdown(_)) {
+        body["parse_mode"] = json!("MarkdownV2");
+    }
     // reqwest errors may contain the bot token in the URL
     let (status, response) = post(&url, &body)
         .map_err(|_| anyhow!("Telegram delivery uncertain, check the chat before retrying"))?;
@@ -101,20 +155,63 @@ mod tests {
     fn sends_plain_text_to_configured_chat() {
         deliver(
             credentials().path(),
-            "€12 <b>literal</b> *text*",
+            Message::Plain("€12 <b>literal</b> *text*"),
             fake_telegram,
         )
         .unwrap();
     }
 
     #[test]
+    fn escapes_markdown_for_plain_and_bold_text() {
+        let literal = r"\_*[]()~`>#+-=|{}.!";
+        let escaped = r"\\\_\*\[\]\(\)\~\`\>\#\+\-\=\|\{\}\.\!";
+        let mut message = Markdown::default();
+        message.text(literal);
+        message.bold("");
+        message.text("\n");
+        message.bold(literal);
+        assert_eq!(message.as_str(), format!("{escaped}\n*{escaped}*"));
+    }
+
+    #[test]
+    fn sends_markdown_v2_without_interpreting_literal_input() {
+        let mut message = Markdown::default();
+        message.bold("Solde *été*");
+        message.text("\n€12.34 [link](url)");
+        deliver(
+            credentials().path(),
+            Message::Markdown(&message),
+            |_, body| {
+                assert_eq!(body["chat_id"], "-987654");
+                assert_eq!(body["parse_mode"], "MarkdownV2");
+                assert_eq!(
+                    body["text"],
+                    "*Solde \\*été\\**\n€12\\.34 \\[link\\]\\(url\\)"
+                );
+                assert_eq!(body["link_preview_options"]["is_disabled"], true);
+                Ok((200, json!({"ok": true})))
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn rejects_empty_or_oversized_text_and_bad_config_before_send() {
+        fn unexpected_http(_: &str, _: &Value) -> Result<(u16, Value)> {
+            panic!("unexpected HTTP")
+        }
+
         let file = credentials();
         for input in ["", "  ", &"x".repeat(4097)] {
-            assert!(deliver(file.path(), input, |_, _| panic!("unexpected HTTP")).is_err());
+            assert!(deliver(file.path(), Message::Plain(input), unexpected_http).is_err());
+        }
+        for input in ["", "  ", &"!".repeat(2048)] {
+            let mut message = Markdown::default();
+            message.bold(input);
+            assert!(deliver(file.path(), Message::Markdown(&message), unexpected_http).is_err());
         }
         let max = "€".repeat(4096);
-        deliver(file.path(), &max, |_, _| {
+        deliver(file.path(), Message::Plain(&max), |_, _| {
             Ok((200, serde_json::json!({"ok":true})))
         })
         .unwrap();
@@ -128,8 +225,7 @@ mod tests {
                 serde_json::json!({"bot_token":token,"chat_id":chat}).to_string(),
             )
             .unwrap();
-            let err =
-                deliver(file.path(), "message", |_, _| panic!("unexpected HTTP")).unwrap_err();
+            let err = deliver(file.path(), Message::Plain("message"), unexpected_http).unwrap_err();
             assert!(!format!("{err:#}").contains("FAKE"));
         }
     }
@@ -144,7 +240,8 @@ mod tests {
             Ok((200, serde_json::json!({}))),
             Err(anyhow::anyhow!("transport failed at /bot101:FAKE_ABC-9/")),
         ] {
-            let error = deliver(file.path(), "private", |_, _| response).unwrap_err();
+            let error =
+                deliver(file.path(), Message::Plain("private"), |_, _| response).unwrap_err();
             let report = format!("{error:#}");
             for secret in ["FAKE", "987654", "private"] {
                 assert!(!report.contains(secret));

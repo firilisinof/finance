@@ -1,18 +1,20 @@
-use anyhow::{Context, Result, bail, ensure};
-use chrono::{Datelike, Days, Local, Months, NaiveDate};
+use anyhow::{Context, Result, ensure};
+use chrono::{Local, NaiveDate};
 use clap::{Parser, Subcommand};
 use finance::{
-    Snapshot,
-    budget::{self, Budget},
-    enable, pluggy, sheets,
+    app::{self, JobLock},
+    config::Settings,
+    enable, notify,
+    report::{self, Options},
+    sheets::Row,
     store::Store,
 };
-use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{path::PathBuf, process::ExitCode};
+
+/// The command finished and printed its result, but the notification failed.
+const EXIT_UNDELIVERED: u8 = 3;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -29,6 +31,7 @@ struct Cli {
     #[command(subcommand)]
     command: Action,
 }
+
 #[derive(Subcommand)]
 enum Action {
     /// Interactively authorize a personal Enable Banking session
@@ -99,98 +102,49 @@ enum Action {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    database: PathBuf,
-    fixture_file: Option<PathBuf>,
-    enable: Option<enable::Config>,
-    pluggy: Option<pluggy::Config>,
-    sheets: Option<sheets::Config>,
-    telegram_file: Option<PathBuf>,
-    stipend_label: Option<String>,
-    planning_end: Option<NaiveDate>,
-    #[serde(default)]
-    budget: Budget,
-}
-fn resolve(path: &mut PathBuf, base: &Path) {
-    if path.is_relative() {
-        *path = base.join(&*path);
+impl Action {
+    /// Commands that refresh the history or may write to the sheet.
+    fn exclusive(&self) -> bool {
+        matches!(
+            self,
+            Self::Sync { .. }
+                | Self::Reconcile { .. }
+                | Self::Daily { .. }
+                | Self::Forecast { .. }
+                | Self::Estimate { .. }
+        )
     }
 }
-impl Settings {
-    fn load(path: &Path) -> Result<Self> {
-        let mut settings: Self =
-            toml::from_str(&fs::read_to_string(path).context("cannot read Finance config")?)
-                .map_err(|_| anyhow::anyhow!("invalid Finance TOML, check keys and types"))?;
-        let base = path.parent().context("missing config directory")?;
-        resolve(&mut settings.database, base);
-        if let Some(ref mut f) = settings.fixture_file {
-            resolve(f, base);
-        }
-        if let Some(ref mut s) = settings.sheets {
-            resolve(&mut s.url_file, base);
-        }
-        ensure!(
-            settings.fixture_file.is_none()
-                || (settings.enable.is_none() && settings.pluggy.is_none()),
-            "fixtures cannot be combined with online providers"
-        );
-        if let Some(e) = &mut settings.enable {
-            resolve(&mut e.key_file, base);
-        }
-        if let Some(p) = &mut settings.pluggy {
-            resolve(&mut p.credentials_file, base);
-        }
-        if let Some(t) = &mut settings.telegram_file {
-            resolve(t, base);
-        }
-        Ok(settings)
-    }
-    fn fetch(&self, since: NaiveDate) -> Result<Vec<(&'static str, Snapshot)>> {
-        let mut sources = Vec::new();
-        if let Some(path) = &self.fixture_file {
-            let fixture = serde_json::from_slice(&fs::read(path)?).context("invalid fixture")?;
-            sources.push(("fixture", fixture));
-        }
-        if let Some(e) = &self.enable {
-            sources.push(("enable", enable::fetch(e, since)?));
-        }
-        if let Some(p) = &self.pluggy {
-            sources.push(("pluggy", pluggy::fetch(p, since)?));
-        }
-        ensure!(!sources.is_empty(), "no providers configured");
-        Ok(sources)
+
+/// A printable result and, for a completed daily run, a failed delivery.
+struct Outcome {
+    value: Value,
+    undelivered: Option<anyhow::Error>,
+}
+
+impl Outcome {
+    fn of(value: impl Serialize) -> Result<Self> {
+        Ok(Self {
+            value: serde_json::to_value(value)?,
+            undelivered: None,
+        })
     }
 }
-fn run(cli: &Cli) -> Result<Value> {
+
+/// Open the history. Only a sync may create it.
+fn open_store(conf: &Settings, create: bool) -> Result<Store> {
+    ensure!(create || conf.database.is_file(), "run finance sync first");
+    Store::open(&conf.database)
+}
+
+fn run(cli: &Cli) -> Result<Outcome> {
     let conf = Settings::load(&cli.config)?;
     let today = Local::now().date_naive();
-    // serialize refreshes and sheet writes across the read-check-apply sequence
-    let _guard = if matches!(
-        cli.command,
-        Action::Sync { .. }
-            | Action::Reconcile { .. }
-            | Action::Daily { .. }
-            | Action::Forecast { .. }
-            | Action::Estimate { .. }
-    ) {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut path = conf.database.as_os_str().to_owned();
-        path.push(".lock");
-        let file = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o660)
-            .open(path)
-            .context("cannot open the Finance lock")?;
-        file.try_lock()
-            .context("another finance job is already running")?;
-        Some(file)
-    } else {
-        None
-    };
+    let _lock = cli
+        .command
+        .exclusive()
+        .then(|| JobLock::acquire(&conf.database))
+        .transpose()?;
     match &cli.command {
         Action::Authorize {
             bank,
@@ -203,7 +157,7 @@ fn run(cli: &Cli) -> Result<Value> {
                 .as_ref()
                 .context("missing [enable] configuration")?;
             enable::onboard(cfg, bank, country, redirect, output)?;
-            return Ok(json!({"session_saved":true}));
+            Outcome::of(json!({"session_saved":true}))
         }
         Action::Estimate {
             date,
@@ -212,163 +166,68 @@ fn run(cli: &Cli) -> Result<Value> {
             description,
             apply,
         } => {
-            ensure!(
-                *amount != 0
-                    && matches!(currency.as_str(), "EUR" | "BRL")
-                    && !description.trim().is_empty(),
-                "invalid estimate"
-            );
-            let sheet = conf
-                .sheets
-                .as_ref()
-                .context("missing [sheets] configuration")?;
-            let before = sheets::read(sheet, *date)?;
-            let mut rows = before.rows.clone();
-            let item = sheets::Row {
+            let item = Row {
                 date: *date,
                 amount: *amount,
                 currency: currency.clone(),
                 description: description.clone(),
                 estimated: true,
             };
-            if rows.contains(&item) {
-                return Ok(json!({"edits":0,"applied":false}));
-            }
-            ensure!(
-                !rows.iter().any(|r| r.date == item.date
-                    && r.currency == item.currency
-                    && r.description == item.description),
-                "similar row exists, review it first"
-            );
-            rows.push(item);
-            let edits = sheets::validate(&before, &rows)?;
-            if *apply {
-                sheets::apply(sheet, &before, &rows)?;
-            }
-            return Ok(json!({"edits":edits,"applied":apply}));
+            Outcome::of(app::estimate(conf.sheets()?, item, *apply)?)
         }
-        Action::Daily { notify: true, .. } => ensure!(
-            conf.telegram_file.is_some(),
-            "missing Telegram configuration"
-        ),
-        _ => {}
-    }
-    if !matches!(cli.command, Action::Sync { .. }) {
-        ensure!(conf.database.is_file(), "run finance sync first");
-    }
-    let mut store = Store::open(&conf.database)?;
-    let dates = store.dates()?;
-    let ready =
-        store.ready()? && !dates.is_empty() && dates.values().all(|d| *d == today.to_string());
-    match cli.command {
         Action::Sync { since } => {
-            store.begin_sync()?;
-            let since = since.unwrap_or(today - Days::new(45));
-            ensure!(since <= today, "sync date is in the future");
-            let sources = conf.fetch(since)?;
-            store.save_all(today, since, &sources)?;
-            let s = store.read()?;
-            Ok(
-                json!({"date":today,"sources":sources.len(),"accounts":s.accounts.len(),"entries":s.entries.len(),"bills":s.bills.len()}),
-            )
+            let mut store = open_store(&conf, true)?;
+            Outcome::of(app::sync(&conf, &mut store, today, *since)?)
         }
         Action::Daily { apply, notify } => {
-            let value = if ready {
-                report::daily(&conf, &mut store, today, apply)
-            } else {
-                bail!("data stale or last sync failed, refresh before continuing")
-            }?;
-            if notify {
-                finance::notify::send(
-                    conf.telegram_file.as_ref().unwrap(),
-                    value["summary"].as_str().context("missing summary")?,
-                )?;
+            let telegram = match notify {
+                true => Some(
+                    conf.telegram_file
+                        .as_deref()
+                        .context("missing Telegram configuration")?,
+                ),
+                false => None,
+            };
+            let mut store = open_store(&conf, false)?;
+            let options = Options {
+                apply: *apply,
+                until: None,
+            };
+            let daily = report::daily(&conf, &mut store, today, options)?;
+            let mut outcome = Outcome::of(&daily)?;
+            if let Some(path) = telegram {
+                outcome.undelivered = notify::send_markdown(path, &daily.telegram()).err();
             }
-            Ok(value)
+            Ok(outcome)
         }
-        Action::Status => Ok(json!({"ready":ready,"refreshed":dates})),
-        Action::Connections => Ok(Value::Array(
-            dates
-                .into_iter()
-                .map(|(source, date)| json!({"source":source,"refreshed":date}))
-                .collect(),
-        )),
-        Action::Balances => Ok(json!(store.read()?.accounts)),
-        Action::Transactions { since } => Ok(json!(
-            store
-                .read()?
-                .entries
-                .into_iter()
-                .filter(|e| since.is_none_or(|d| e.date >= d))
-                .collect::<Vec<_>>()
-        )),
-        Action::Bills { open } => Ok(json!(
-            store
-                .read()?
-                .bills
-                .into_iter()
-                .filter(|b| !open || !b.closed)
-                .collect::<Vec<_>>()
-        )),
-        _ => {
-            ensure!(
-                ready,
-                "data stale or last sync failed, refresh before continuing"
-            );
-            let sheet = conf
-                .sheets
-                .as_ref()
-                .context("missing [sheets] configuration")?;
-            let s = store.read()?;
-            match cli.command {
-                Action::Reconcile { month, apply, .. } => {
-                    let start = month
-                        .unwrap_or(today)
-                        .with_day(1)
-                        .context("invalid month")?;
-                    let end = start
-                        .checked_add_months(Months::new(1))
-                        .and_then(|d| d.pred_opt())
-                        .context("month out of range")?;
-                    let before = sheets::read(sheet, start)?;
-                    let plan = budget::plan(
-                        &s,
-                        &before.rows,
-                        &conf.budget,
-                        start,
-                        end,
-                        &store.history()?,
-                    )?;
-                    let edits = sheets::validate(&before, &plan.rows)?;
-                    if apply {
-                        ensure!(
-                            plan.review.is_empty(),
-                            "review outstanding conflicts with reconcile --dry-run before applying"
-                        );
-                        sheets::apply(sheet, &before, &plan.rows)?;
-                        store.record(&plan.matched)?;
-                    }
-                    Ok(
-                        json!({"month":start,"applied":apply,"edits":edits,"added":plan.added,"updated":plan.updated,"review":plan.review,
-                        "proposed":plan.rows.iter().filter(|r|!before.rows.contains(r)).collect::<Vec<_>>()}),
-                    )
-                }
-                Action::Forecast { until } => {
-                    let mut scenario = conf;
-                    scenario.planning_end = Some(until);
-                    let mut preview = report::daily(&scenario, &mut store, today, false)?;
-                    ensure!(
-                        preview["review"] == json!([]),
-                        "forecast withheld, inspect finance daily --json for conflicts"
-                    );
-                    let horizon = preview["forecasts"]
-                        .as_array_mut()
-                        .and_then(|v| v.last_mut())
-                        .context("no forecast available")?;
-                    Ok(horizon["balances"].take())
-                }
-                _ => bail!("unexpected action"),
-            }
+        Action::Status => Outcome::of(app::freshness(&open_store(&conf, false)?, today)?),
+        Action::Connections => {
+            let dates = open_store(&conf, false)?.dates()?;
+            Outcome::of(
+                dates
+                    .into_iter()
+                    .map(|(source, date)| json!({"source":source,"refreshed":date}))
+                    .collect::<Vec<_>>(),
+            )
+        }
+        Action::Balances => Outcome::of(open_store(&conf, false)?.read()?.accounts),
+        Action::Transactions { since } => {
+            let mut entries = open_store(&conf, false)?.read()?.entries;
+            entries.retain(|e| since.is_none_or(|d| e.date >= d));
+            Outcome::of(entries)
+        }
+        Action::Bills { open } => {
+            let mut bills = open_store(&conf, false)?.read()?.bills;
+            bills.retain(|b| !open || !b.closed);
+            Outcome::of(bills)
+        }
+        Action::Reconcile { month, apply, .. } => {
+            let mut store = open_store(&conf, false)?;
+            Outcome::of(app::reconcile(&conf, &mut store, today, *month, *apply)?)
+        }
+        Action::Forecast { until } => {
+            let mut store = open_store(&conf, false)?;
+            Outcome::of(app::forecast(&conf, &mut store, today, *until)?)
         }
     }
 }
@@ -394,20 +253,35 @@ fn display(value: &Value) {
         _ => println!("{value}"),
     }
 }
-fn main() {
-    let cli = Cli::parse();
-    match run(&cli) {
-        Ok(value) if cli.json => println!("{value}"),
-        Ok(value) => display(&value),
-        Err(e) => {
-            if cli.json {
-                eprintln!("{}", json!({"error":e.to_string()}));
-            } else {
-                eprintln!("finance: {e}");
-            }
-            std::process::exit(1);
-        }
+
+fn report_error(json: bool, error: &anyhow::Error) {
+    if json {
+        eprintln!("{}", json!({"error":error.to_string()}));
+    } else {
+        eprintln!("finance: {error}");
     }
 }
 
-mod report;
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(outcome) => {
+            if cli.json {
+                println!("{}", outcome.value);
+            } else {
+                display(&outcome.value);
+            }
+            match outcome.undelivered {
+                None => ExitCode::SUCCESS,
+                Some(error) => {
+                    report_error(cli.json, &error);
+                    ExitCode::from(EXIT_UNDELIVERED)
+                }
+            }
+        }
+        Err(error) => {
+            report_error(cli.json, &error);
+            ExitCode::FAILURE
+        }
+    }
+}
