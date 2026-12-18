@@ -12,8 +12,8 @@ Finance stores imported records and reconciliation history in a private database
 
 - Banks and account information providers handle account access and consent. See [Enable Banking](https://enablebanking.com/) and [Pluggy](https://www.pluggy.ai/).
 - Google Sheets hosts the operator’s private budget. A preview reads the sheet. Writing changes requires a separate option.
-- If notifications are enabled, Telegram receives a summary that can include balances, spending projections and review counts.
-- If optional automated review is enabled, the application sends summary counts to the configured review service.
+- If notifications are enabled, Telegram receives a summary that can include balances, spending projections, bank names and financing details. When a conflict blocks the forecast, the message can show up to six reasons with dates and amounts, plus the number of remaining issues. Account and transaction IDs stay in the local report.
+- If the installation's optional automated review job is enabled, that job sends the date, whether changes were applied and the counts of additions, updates and review items to the configured review service. Finance itself does not contact that service.
 
 The operator does not sell personal financial data or use it for advertising. The public source repository contains no personal financial records from the installation.
 

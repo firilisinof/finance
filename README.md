@@ -4,17 +4,34 @@ Finance imports personal bank data into SQLite and reconciles it with an editabl
 
 ## Try it locally
 
-Use a private working directory. The example uses synthetic data and needs no credentials.
+The example uses synthetic data and needs no credentials. Copy it to a private directory so Finance creates the database there, next to the configuration file.
 
 ```sh
-nix build
 nix develop
-cargo test --locked
-cargo run -- --config examples/fixture.toml sync --since 2026-03-01
-cargo run -- --config examples/fixture.toml transactions --json
+dir="$(mktemp -d)"
+cp examples/fixture.toml examples/sample.json "$dir/"
+cargo run --locked -- --config "$dir/fixture.toml" sync --since 2026-03-01
+cargo run --locked -- --config "$dir/fixture.toml" transactions --json
 ```
 
-`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. GitHub Actions runs the same checks, the tests on the declared minimum Rust version and `nix flake check`. The build links the SQLite library that pkg-config finds, which Nix supplies. Add a failing test before implementing a change. Use fake transports and invented data in tests.
+Run `nix build` to build the package or `nix flake check` to check the flake and run the tests. The [contributing guide](CONTRIBUTING.md) covers development checks and test conventions. The [architecture guide](docs/architecture.md) explains how the modules fit together.
+
+## Commands
+
+| Command | Purpose | Needs a sync today | Can change or send |
+|---|---|---|---|
+| `sync [--since DATE]` | Refresh bank history from every configured provider | no | SQLite |
+| `status`, `connections` | Readiness and last refresh per source | no | no |
+| `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
+| `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
+| `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
+| `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet and local matches with `--apply`, Telegram with `--notify` |
+| `forecast --until DATE` | Balances projected to a date | yes | no |
+| `authorize --bank NAME --country CODE --redirect URL --output FILE` | Interactive Enable Banking consent | no | bank consent and a new session file |
+
+Add `--json` for machine-readable output. The sync date uses the machine's local time. If midnight passes after a sync, run `sync` again before using `reconcile`, `daily` or `forecast`.
+
+The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily` and `forecast` take an exclusive lock on `<database>.lock`, including during previews.
 
 ## Configuration
 
@@ -35,7 +52,7 @@ credentials_file = "pluggy.json"
 max_age_hours = 48
 ```
 
-- [Enable Banking](https://enablebanking.com/docs/api/linked-accounts) requires a personal restricted application, linked accounts and separate account-information consent. Start with an empty sessions array. In a private terminal run `finance authorize --bank N26 --country DE --redirect https://localhost:9000/callback --output /private/path/session`. Supply the bank name, country and exact registered callback for your account. Paste the browser's full return URL at the hidden prompt. The command checks state and writes the new session ID to a new owner-only file. Put it in the encrypted sessions list. Repeat for each bank and renew expired sessions. Keep private keys, callback URLs and session IDs out of logs.
+- [Enable Banking](https://enablebanking.com/docs/api/linked-accounts) requires a personal restricted application, linked accounts and separate account-information consent. An empty sessions array is enough for `finance authorize`, but `sync` needs at least one session. In a private terminal run `finance authorize --bank N26 --country DE --redirect https://localhost:9000/callback --output /private/path/session`. Supply the bank name, country and exact registered callback for your account. Paste the browser's full return URL at the hidden prompt. The command checks state and writes the new session ID to a new owner-only file. Put it in the encrypted sessions list. Repeat for each bank and renew expired sessions. Keep private keys, callback URLs and session IDs out of logs.
 - When a linked bank returns a separate account outside the budget currencies, set `exclude_currencies = ["USD"]` under `[enable]` to omit that currency. Finance checks the balance currency before reading transactions. Mixed-currency responses and unsupported currencies without an explicit exclusion still stop the import.
 - Finance prefers booked balances, then available balances. When the bank supplies only an expected balance (`XPCD`), the daily report flags it because it can include pending activity.
 - [Meu Pluggy](https://docs.pluggy.ai/en/docs/guides/meu-pluggy-personal-use) requires the personal connector and one item ID per authorized institution. The credentials file holds JSON such as `{"clientId":"demo","clientSecret":"demo","items":{"bank":"demo-item"}}`. Recheck IDs after consent renewal. Finance refuses stale or partial refreshes.
@@ -122,12 +139,12 @@ Record one confirmed positive opening entry named `Cash` on that date. Tag subse
 
 ## Daily operation
 
-1. Run `finance sync` with the bank config. The default overlap is 45 days. Use `--since YYYY-MM-DD` for a different start. A failed refresh blocks reconciliation while retaining cached history. Check `connections`, `status`, `balances`, `transactions --since YYYY-MM-DD` and `bills --open`. The open amounts are provisional. Missing dates, unsupported currencies, missing references and account set changes require review.
+1. Run `finance sync` with the bank config. The default overlap is 45 days. Use `--since YYYY-MM-DD` for a different start. A failed refresh blocks reconciliation while retaining cached history. Check `connections`, `status`, `balances`, `transactions --since YYYY-MM-DD` and `bills --open`. The open amounts are provisional. Missing dates, unsupported currencies, missing references without remittance details and account set changes require review.
 2. With the budget config, run `finance reconcile --dry-run --json`. Pass `--month 2026-03-01` to select another month. For a planned expense try `finance estimate --date 2027-03-12 --currency EUR --amount=-35000 --description Hotel`. Inspect the result. Add `--apply` to write. An estimate can be added independently of a bank sync.
 3. Use `finance forecast --until 2027-08-31` or `finance daily --json` for all horizons. Daily includes the previous month during the first week, then the current and upcoming tabs through the configured end or last tab. Each projection starts from bank balances plus cash. It applies estimated movements and daily allowances, includes overdue expenses in the loaded months, then subtracts the reserve from the lowest projected balance. Negative remaining amounts indicate a projected shortfall. The stipend prefix selects the next estimated income for the first horizon.
-4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in `{"bot_token":"example","chat_id":"123"}`. Review items suppress daily writes and forecasts.
+4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in the file configured by `telegram_file`, for example `{"bot_token":"123456:example-token","chat_id":"123"}`. Use a token in the form `<bot id>:<key>` and a numeric chat ID or an `@channel` name. Review items suppress daily writes and forecasts.
 
-Each item in the JSON `review` array has a `reason` code such as `unpaired_transfer` or `estimate_mismatch`. A transaction item also names its date, currency, amount, `account` and `entry` ID, which a `[[budget.reviewed]]` reference can use. For a failed rule, `rule` gives its position in the full `[[budget.reviewed]]` list, starting at 1.
+Each item in the JSON `review` array has a `reason` code such as `unpaired_transfer` or `estimate_mismatch`. A transaction item includes its date, currency, signed amount, `account` and `entry`. For a `[[budget.reviewed]]` reference, copy `account` and use `entry` as `id`. For a failed rule, `rule` gives its position in the full `[[budget.reviewed]]` list, starting at 1.
 
 If Telegram delivery fails after the report is complete, Finance still prints the report, including whether it applied changes, and exits with status 3. Other daily run failures exit with status 1 and print nothing on standard output. A delivery timeout is ambiguous. Check the chat before retrying.
 
@@ -139,4 +156,4 @@ When Enable Banking omits the bank reference on a booked transaction with remitt
 
 Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
 
-Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database written by a newer build. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.
+Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database whose schema version is newer than the build supports. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.
