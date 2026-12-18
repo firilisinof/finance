@@ -196,7 +196,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
             let daily = report::daily(&conf, &mut store, today, options)?;
             let mut outcome = Outcome::of(&daily)?;
             if let Some(path) = telegram {
-                outcome.undelivered = notify::send(path, &daily.summary).err();
+                outcome.undelivered = notify::send_markdown(path, &daily.telegram()).err();
             }
             Ok(outcome)
         }

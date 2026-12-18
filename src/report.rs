@@ -1,5 +1,7 @@
 //! The daily check: plan every loaded month, forecast spending room and optionally apply.
 
+mod telegram;
+
 use crate::{
     budget::{self, Outlook, Plan},
     config::Settings,
@@ -19,7 +21,7 @@ pub struct Horizon {
     pub balances: Vec<Outlook>,
 }
 
-/// Result of [`daily`]. `summary` is the plain-text message for notifications.
+/// Result of [`daily`]. `summary` is the plain-text summary for the CLI and JSON output.
 #[derive(Debug, Serialize)]
 pub struct Daily {
     pub date: NaiveDate,
@@ -32,6 +34,8 @@ pub struct Daily {
     pub applied: bool,
     /// Empty while any item needs review.
     pub forecasts: Vec<Horizon>,
+    #[serde(skip)]
+    notes: Vec<Note>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -76,12 +80,41 @@ fn last_day(month: NaiveDate) -> Result<NaiveDate> {
         .context("month out of range")
 }
 
-fn financing_note(rule: &budget::Reviewed, today: NaiveDate) -> Option<String> {
+#[derive(Debug)]
+enum Note {
+    Expected(String),
+    Financed {
+        currency: String,
+        due: NaiveDate,
+        principal: i64,
+    },
+}
+
+impl Note {
+    fn plain(&self) -> String {
+        match self {
+            Self::Expected(name) => {
+                format!("{name} expected balance may include pending activity.")
+            }
+            Self::Financed {
+                currency,
+                due,
+                principal,
+            } => format!(
+                "{currency} {} financed on the {due} statement. Forecast excludes any installments and fees missing from later bills or estimates.",
+                amount(*principal)
+            ),
+        }
+    }
+}
+
+fn financing_note(rule: &budget::Reviewed, today: NaiveDate) -> Option<Note> {
     let (currency, due, principal) = rule.financing()?;
-    (due <= today).then(|| format!(
-        "{currency} {} financed on the {due} statement. Forecast excludes any installments and fees missing from later bills or estimates.",
-        amount(principal)
-    ))
+    (due <= today).then(|| Note::Financed {
+        currency: currency.to_owned(),
+        due,
+        principal,
+    })
 }
 
 /// The first month to reconcile: the previous month during the first week, if loaded.
@@ -123,7 +156,7 @@ fn earlier_cash(
     Ok(rows)
 }
 
-fn summary(report: &Daily, notes: impl IntoIterator<Item = String>) -> String {
+fn summary(report: &Daily) -> String {
     let mut lines = vec![format!("Finance {}", report.date)];
     if report.review.is_empty() {
         lines.push(format!(
@@ -150,7 +183,7 @@ fn summary(report: &Daily, notes: impl IntoIterator<Item = String>) -> String {
                 join(&h.balances, |f| f.remaining)
             ));
         }
-        lines.extend(notes);
+        lines.extend(report.notes.iter().map(Note::plain));
     } else {
         lines.push(format!(
             "{} items need review. No writes or forecast.",
@@ -234,8 +267,8 @@ pub fn daily(
         updated: months.iter().map(|(_, plan)| plan.updated).sum(),
         applied: false,
         forecasts: vec![],
+        notes: vec![],
     };
-    let mut notes = vec![];
     if report.review.is_empty() {
         let stipend = conf.stipend_label.as_ref().and_then(|label| {
             planned
@@ -263,12 +296,12 @@ pub fn daily(
             .filter(|a| a.expected_balance && !conf.budget.exclude_accounts.contains(&a.id))
             .map(|a| display_name(&a.name))
             .collect();
-        notes.extend(
+        report.notes.extend(
             expected
                 .into_iter()
-                .map(|bank| format!("{bank} expected balance may include pending activity.")),
+                .map(|name| Note::Expected(name.to_owned())),
         );
-        notes.extend(
+        report.notes.extend(
             conf.budget
                 .reviewed
                 .iter()
@@ -282,7 +315,7 @@ pub fn daily(
             report.applied = true;
         }
     }
-    report.summary = summary(&report, notes);
+    report.summary = summary(&report);
     Ok(report)
 }
 
@@ -322,8 +355,8 @@ mod tests {
         )
         .unwrap();
         let due = date("2026-01-05");
-        assert_eq!(financing_note(&reviewed, due.pred_opt().unwrap()), None);
-        let note = financing_note(&reviewed, due).unwrap();
+        assert!(financing_note(&reviewed, due.pred_opt().unwrap()).is_none());
+        let note = financing_note(&reviewed, due).unwrap().plain();
         assert!(note.contains("EUR 19.00 financed") && note.contains("installments and fees"));
     }
 
@@ -377,17 +410,18 @@ mod tests {
             added: 3,
             updated: 1,
             applied: false,
+            notes: vec![Note::Expected("N26".into())],
             forecasts: vec![Horizon {
                 label: "Budget end",
                 until: date("2026-03-31"),
                 balances: vec![outlook(12345, -50)],
             }],
         };
-        let text = summary(&report, ["Note.".to_owned()]);
+        let text = summary(&report);
         assert_eq!(
             text,
             "Finance 2026-03-01\nPreview • 3 new, 1 updated\nNow  EUR 123.45\n\
-             Budget end (2026-03-31)  EUR -0.50\nNote.\n\
+             Budget end (2026-03-31)  EUR -0.50\nN26 expected balance may include pending activity.\n\
              Review transactions without a bank reference (2)."
         );
         report.provisional = 0;
@@ -402,7 +436,7 @@ mod tests {
             })
             .into();
         assert_eq!(
-            summary(&report, ["Hidden.".to_owned()]),
+            summary(&report),
             "Finance 2026-03-01\n2 items need review. No writes or forecast."
         );
     }
