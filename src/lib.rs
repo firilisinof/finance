@@ -1,6 +1,22 @@
 //! Bank imports and monthly budget reconciliation.
+//!
+//! Providers ([`enable`], [`pluggy`]) produce a [`Snapshot`] that [`store`] keeps
+//! in SQLite. [`budget`] plans ledger rows from that history, [`sheets`] reads and
+//! writes the Google Sheets ledger, and [`report`] and [`app`] combine them into
+//! the use cases that the CLI exposes.
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+
+pub mod app;
+pub mod budget;
+pub mod config;
+pub mod enable;
+mod http;
+pub mod notify;
+pub mod pluggy;
+pub mod report;
+pub mod sheets;
+pub mod store;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,12 +76,3 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
     pub bills: Vec<Bill>,
 }
-
-pub mod store;
-
-pub mod budget;
-pub mod enable;
-mod http;
-pub mod notify;
-pub mod pluggy;
-pub mod sheets;

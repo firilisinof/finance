@@ -27,6 +27,7 @@
             clippy
             rustfmt
             rust-analyzer
+            pkg-config
             sqlite
           ];
         };
