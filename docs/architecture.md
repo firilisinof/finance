@@ -82,5 +82,7 @@ The `account`, `movement`, `bill` and `applied` tables store records as JSON in 
 | `refresh` | Last refresh date and window per source |
 | `applied` | Bank entries matched during an apply run, used to detect later changes |
 | `agent_link` | Stable bank entries paired with a confirmed row or with each other for an internal transfer |
-| `pending_batch` | At most one unresolved reconciliation batch, its expected state fingerprints and the matches awaiting confirmation |
+| `pending_batch` | One unresolved reconciliation batch per affected month, its expected state fingerprints and the matches awaiting confirmation |
 | `sync_state` | Whether the last sync completed |
+
+Version 5 scopes recovery to each affected month and includes transaction types in the sheet fingerprint, even for zero amounts. A pending version 4 batch must finish with its original verifier before migration. A changed or unreadable carry-in blocks recording a written batch. Clearing a verified unchanged tab requires explicit confirmation that the original request has finished.

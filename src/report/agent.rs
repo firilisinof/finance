@@ -56,17 +56,19 @@ impl Window<'_> {
         serde_json::to_writer(
             &mut hash,
             &(
-                "finance-agent-v1",
+                "finance-agent-v2",
                 self.today,
                 self.end,
                 &self.snapshot,
                 &self.months,
+                &self.balance_only,
                 &self.cash,
                 difference,
                 &self.conf.budget,
                 &self.conf.stipend_label,
                 self.history.applied.values().collect::<Vec<_>>(),
                 &self.history.links,
+                &self.history.pending,
             ),
         )?;
         Ok(format!("{:x}", hash.finalize()))
@@ -80,6 +82,7 @@ impl Window<'_> {
         for entry in self
             .months
             .iter()
+            .chain(&self.balance_only)
             .flat_map(|m| &m.rows)
             .filter(|r| !r.estimated && r.date <= self.today)
         {
@@ -160,6 +163,7 @@ fn inspection<'a>(
         history: store.history()?,
         cash: Vec::new(),
         months: vec![before],
+        balance_only: Vec::new(),
     };
     let token = format!("month-{}", window.fingerprint(&opening.balances)?);
     Ok((window, opening, token))
@@ -188,8 +192,13 @@ pub fn inspect(
 }
 
 /// No credentials, account IDs, bank references or raw formula expressions.
-pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value> {
-    let window = Window::load(conf, store, today, None)?;
+pub fn propose(
+    conf: &Settings,
+    store: &Store,
+    today: NaiveDate,
+    review_month: Option<NaiveDate>,
+) -> Result<Value> {
+    let window = Window::load(conf, store, today, None, review_month)?;
     let opening = window
         .book
         .opening(window.months.first().context("no review month")?.month)?;
@@ -262,7 +271,9 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
             .iter()
             .filter(|row| !before.rows.contains(row))
             .collect::<Vec<_>>();
-        let warnings = plan.review.iter().map(|r| {
+        // the direct planner cannot match grouped or offset bookings, so give the agent
+        // the per-entry previously_applied guard and require a fresh confirmed match
+        let warnings = plan.review.iter().filter(|r| r.reason != budget::Reason::AppliedRowMissing).map(|r| {
             json!({"reason": r.reason, "date": r.date, "currency": r.currency, "amount": r.amount})
         }).collect::<Vec<_>>();
         months.push(json!({
@@ -295,6 +306,8 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
     Ok(json!({
         "version": 1,
         "date": today,
+        "review_month":review_month,
+        "balance_only_months":window.balance_only.iter().map(|m|m.month).collect::<Vec<_>>(),
         "snapshot": window.fingerprint(&difference)?,
         "difference_before": difference,
         "accepted_difference": conf.budget.accepted_difference.get(&today).cloned().unwrap_or_default(),
@@ -317,7 +330,7 @@ pub fn reopen(
     let (window, opening, expected) = if snapshot.starts_with("month-") {
         inspection(conf, store, today, month)?
     } else {
-        let window = Window::load(conf, store, today, None)?;
+        let window = Window::load(conf, store, today, None, None)?;
         let opening = window
             .book
             .opening(window.months.first().context("no review month")?.month)?;
@@ -361,6 +374,7 @@ pub fn execute(
     conf: &Settings,
     store: &mut Store,
     today: NaiveDate,
+    review_month: Option<NaiveDate>,
     bytes: &[u8],
     apply: bool,
 ) -> Result<Outcome> {
@@ -371,7 +385,7 @@ pub fn execute(
             e.column()
         )
     })?;
-    let window = Window::load(conf, store, today, None)?;
+    let window = Window::load(conf, store, today, None, review_month)?;
     let opening = window
         .book
         .opening(window.months.first().context("no review month")?.month)?;

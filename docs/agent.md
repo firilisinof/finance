@@ -43,6 +43,16 @@ The agent reviews a fresh snapshot each time. Pass `--apply` to allow a successf
 
 When the agent defers, the local result contains `question`, `applied: false`, and no forecast. An optional Telegram notice directs the operator to that result. Add the answer to the trusted context and run again. A missing, malformed or stale decision never falls back to automatic application.
 
+## Review a past month
+
+Use the first day of a past month to select just that tab. Check that the bank history covers the requested dates. The same `require_agent` setting and payment checks apply.
+
+```sh
+finance-agent --review-month 2028-04-01 --context /private/budget-rules.txt
+```
+
+Add `--apply` only after reviewing the preview. For a separate orchestrator, pass the same `--review-month` to both `propose` and `execute`. Only the selected tab can receive edits or links. Finance loads every later month through today for the balance check and includes those tabs in the approval digest. Intervening tabs must exist. Unresolved differences still block approval. This mode produces no daily forecast or notification.
+
 ## Use another orchestrator
 
 The two commands below can run in separate processes. The decision maker gets the proposal and trusted context. Keep execution flags and credentials with the operator.
@@ -103,6 +113,8 @@ Finance exposes today's allowance as `accepted_difference`. It includes rule-bac
 
 Each entry needs exactly one decision. A target row can be used once. If a match spans months, requires a manual split across rows, or lacks evidence, use a single deferral.
 
+An entry marked `previously_applied` needs a confirmed match, possibly as part of a group with provisional references. It cannot create another posting or confirm an estimate. Direct reconciliation can still report `applied_row_missing` until the agent verifies the group. When separate same-day payments are indistinguishable, give their existing rows distinct descriptions and request a new proposal. Never merge unrelated payments to get past the duplicate check.
+
 ```json
 {"snapshot":"<digest from the proposal>","action":"defer","question":"Do both deposits belong to the combined income row?"}
 ```
@@ -115,16 +127,18 @@ The private execution result includes proposed rows under `changes` and the proj
 
 ### Recover an interrupted batch
 
-Finance saves a private record of the expected before and after states and the reviewed evidence before sending each reconciliation batch. It verifies the workbook, sheet, row positions, values, formulas and helpers before recording the matches and clearing that record in one SQLite transaction. If a write or verification fails, stop other edits and run `finance recover --json`. A pending batch blocks another reconciliation.
+Finance saves a private record of the expected before and after states and the reviewed evidence before sending each reconciliation batch. It checks all tabs used in the balance calculation before the first write, then rechecks the target immediately before each request. It verifies the workbook, sheet, row positions, types, values, formulas and helpers before recording the matches and clearing that record in one SQLite transaction.
+
+If a write or verification fails, stop edits to the affected tab and run `finance recover --json`. Pending requests block the affected months and movements, including bookings that move to a new month. Unrelated months remain available. When several records are pending, select one with `--month YYYY-MM-01`.
 
 | State | Operator action |
 |---|---|
 | `none` | No unresolved request. Inspect any earlier completed months and request a fresh proposal. |
-| `written` | Check the affected tab. If `opening_changed` is true, investigate and restore the reviewed carry-in before proceeding. Run `finance recover --apply --json` to record the original matches. |
-| `unchanged` | Confirm the remote request has finished. Use `finance recover --apply --json` to clear the attempt without recording any matches. |
+| `written` | Check the affected tab. If `opening_changed` is true or null, investigate and restore the reviewed carry-in before proceeding. Run `finance recover --apply --json` to record the original matches. |
+| `unchanged` | A request may still be in flight. If you have independently verified it has finished, use `finance recover --apply --confirm-finished --json` to clear the attempt without recording any matches. An unreadable carry-in appears as null and does not prevent clearing this state. |
 | `diverged` | Preserve a copy and compare the affected tab with the reviewed state and version history. Resolve the discrepancy before trying recovery again. Finance refuses to guess. |
 
-Recovery never sends a sheet edit. Earlier months may already have succeeded. Review a new proposal before resuming.
+Recovery never sends a sheet edit. The transport supplies no durable completion receipt. If you cannot establish that the request finished, keep the affected month on hold. Earlier months may already have succeeded. Review a new proposal before resuming.
 
 Saved matches survive row reordering and bank description changes. Finance looks for the original row first. For an ordinary row it also accepts a unique description change with the same date, signed amount, currency and confirmed status. It preserves the new wording. A change between proposal and execution still invalidates the snapshot.
 

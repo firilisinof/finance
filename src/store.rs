@@ -4,8 +4,8 @@ use crate::{
     budget::{Plan, agent::Link},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::NaiveDate;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use chrono::{Datelike, NaiveDate};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
     include_str!("../migrations/004.sql"),
+    include_str!("../migrations/005.sql"),
 ];
 
 pub struct Store(Connection);
@@ -30,6 +31,7 @@ pub struct Store(Connection);
 pub struct History {
     pub(crate) applied: BTreeMap<(String, String), Entry>,
     pub(crate) links: Vec<Link>,
+    pub(crate) pending: BTreeMap<NaiveDate, Vec<Entry>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +109,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let Some(sql) = MIGRATIONS.get(index) else {
             break;
         };
+        if index == 4 {
+            ensure!(
+                !tx.query_row("SELECT EXISTS(SELECT 1 FROM pending_batch)", [], |r| r
+                    .get::<_, bool>(0))?,
+                "finish the pending sheet batch with schema version 4 before upgrading"
+            );
+        }
         tx.execute_batch(sql)
             .with_context(|| format!("database migration {} failed", index + 1))?;
         tx.pragma_update(None, "user_version", index + 1)?;
@@ -277,31 +286,32 @@ impl Store {
         tx.commit()?;
         Ok(result)
     }
-    pub(crate) fn pending(&self) -> Result<Option<Pending>> {
-        let body: Option<String> = self
-            .0
-            .query_row(
-                "SELECT body FROM pending_batch WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        body.map(|text| serde_json::from_str(&text).context("invalid pending batch"))
-            .transpose()
+    pub(crate) fn pending_batches(&self) -> Result<Vec<Pending>> {
+        many(&self.0, "SELECT body FROM pending_batch ORDER BY month")
+            .context("invalid pending batch")
     }
 
-    pub fn require_settled(&self) -> Result<()> {
+    pub fn require_settled(&self, date: NaiveDate) -> Result<()> {
+        let month = date.with_day(1).context("invalid month")?;
         ensure!(
-            self.pending()?.is_none(),
-            "unfinished sheet batch, inspect finance recover --json"
+            !self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_batch WHERE month=?1)",
+                [month.to_string()],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "unfinished sheet batch, inspect finance recover --month {month} --json"
         );
         Ok(())
     }
 
     pub fn history(&self) -> Result<History> {
         let tx = self.0.unchecked_transaction()?;
-        self.require_settled()?;
         let history = History {
+            pending: self
+                .pending_batches()?
+                .into_iter()
+                .map(|p| (p.month, p.record.matched))
+                .collect(),
             applied: many::<Entry>(&tx, "SELECT body FROM applied")?
                 .into_iter()
                 .map(|e| ((e.account.clone(), e.id.clone()), e))
@@ -361,8 +371,8 @@ impl Store {
     }
     pub(crate) fn stage(&self, pending: &Pending) -> Result<()> {
         self.0.execute(
-            "INSERT INTO pending_batch VALUES (1,?1)",
-            [serde_json::to_string(pending)?],
+            "INSERT INTO pending_batch VALUES (?1,?2)",
+            params![pending.month.to_string(), serde_json::to_string(pending)?],
         )?;
         Ok(())
     }
@@ -378,8 +388,8 @@ impl Store {
         if let Some(pending) = pending {
             ensure!(
                 tx.execute(
-                    "DELETE FROM pending_batch WHERE singleton=1 AND body=?1",
-                    [serde_json::to_string(pending)?]
+                    "DELETE FROM pending_batch WHERE month=?1 AND body=?2",
+                    params![pending.month.to_string(), serde_json::to_string(pending)?]
                 )? == 1,
                 "pending batch changed, inspect recovery"
             );
@@ -468,6 +478,63 @@ mod tests {
         assert_eq!(version(&path)?, MIGRATIONS.len());
         Store::open(&path)?;
         assert_eq!(version(&path)?, MIGRATIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_four_request_must_finish_before_switching_verifiers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.sqlite");
+        let db = Connection::open(&path)?;
+        for sql in &MIGRATIONS[..4] {
+            db.execute_batch(sql)?;
+        }
+        db.pragma_update(None, "user_version", 4)?;
+        db.execute(
+            "INSERT INTO pending_batch VALUES (1,'private-pending-body')",
+            [],
+        )?;
+        let error = Store::open(&path).err().context("expected pending batch")?;
+        assert!(error.to_string().contains("version 4"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(version(&path)?, 4);
+        assert_eq!(
+            db.execute("DELETE FROM pending_batch WHERE singleton=1", [])?,
+            1
+        );
+        Store::open(&path)?;
+        assert_eq!(version(&path)?, MIGRATIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_batches_are_unique_per_month_and_retire_independently() -> Result<()> {
+        let mut db = Store::open(":memory:".as_ref())?;
+        let january = Pending {
+            month: "2026-01-01".parse()?,
+            before: "old".into(),
+            after: "new".into(),
+            opening: None,
+            record: Record::from(&Plan::default()),
+        };
+        let february = Pending {
+            month: "2026-02-01".parse()?,
+            before: "old".into(),
+            after: "new".into(),
+            opening: None,
+            record: Record::from(&Plan::default()),
+        };
+        db.stage(&january)?;
+        db.stage(&february)?;
+        assert!(db.stage(&january).is_err());
+        assert!(db.require_settled("2026-01-30".parse()?).is_err());
+        assert_eq!(db.pending_batches()?.len(), 2);
+        db.complete(Some(&january), None)?;
+        assert_eq!(db.pending_batches()?.len(), 1);
+        db.require_settled(january.month)?;
+        assert!(db.require_settled(february.month).is_err());
+        db.complete(Some(&february), None)?;
+        db.require_settled(february.month)?;
         Ok(())
     }
 

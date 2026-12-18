@@ -59,6 +59,25 @@ struct Reference {
 type Key<'a> = (&'a str, &'a str);
 
 impl Reviewed {
+    /// Also reserve references from adjacent months during the transfer search.
+    pub(super) fn claims(&self, e: &crate::Entry) -> bool {
+        let key = (e.account.as_str(), e.id.as_str());
+        match &self.action {
+            Action::Transfer { debit, credit } => debit.key() == key || credit.key() == key,
+            Action::Receipts(receipts) => receipts.iter().any(|r| r.reference.key() == key),
+            Action::FinancedBill { debit, .. }
+            | Action::AdjacentDebit {
+                debit,
+                resolution: Resolution::Payment(_),
+                ..
+            } => debit.key() == key,
+            Action::AdjacentDebit {
+                resolution: Resolution::Unrelated,
+                ..
+            } => false,
+        }
+    }
+
     pub(super) fn unrelated(&self, e: &crate::Entry, bill: &crate::Bill, currency: &str) -> bool {
         matches!(&self.action, Action::AdjacentDebit {
             debit, card, due, resolution: Resolution::Unrelated

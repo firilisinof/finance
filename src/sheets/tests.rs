@@ -173,6 +173,19 @@ fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
 }
 
 #[test]
+fn recovery_fingerprint_preserves_the_type_of_zero_amounts() -> Result<()> {
+    let mut raw = grid();
+    raw[3][4] = json!(0);
+    raw[3][2] = json!("Despesa");
+    let before = sample(raw.clone())?;
+    raw[3][2] = json!("Receita");
+    let changed = sample(raw)?;
+    assert_eq!(before.rows, changed.rows);
+    assert_ne!(before.fingerprint()?, changed.fingerprint()?);
+    Ok(())
+}
+
+#[test]
 fn planned_mappings_protect_formulas_amounts_and_confirmations() {
     let month = sample(grid()).unwrap();
     let mut rows = month.rows.clone();

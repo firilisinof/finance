@@ -165,6 +165,7 @@ pub(crate) fn prepare<'a>(
     until: NaiveDate,
     history: &History,
 ) -> Result<Work<'a>> {
+    evidence.require_settled(history, from, until)?;
     let s = evidence.snapshot;
     let mut plan = Plan {
         rows: old.to_vec(),

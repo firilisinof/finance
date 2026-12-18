@@ -32,6 +32,20 @@ impl Ledger {
         fs::write(path, format!("{settings}\n{text}\n")).unwrap();
     }
 
+    fn extra_month(&self, date: chrono::NaiveDate) {
+        let current = finance::sheets::tab_title(self.1);
+        let title = finance::sheets::tab_title(date);
+        fs::copy(self.file("before"), self.file("extra")).unwrap();
+        self.script(&format!(r#""title":"{current}","sheetId":2"#),
+            &format!(r#""title":"{current}","sheetId":2}}}},{{"properties":{{"title":"{title}","sheetId":3"#));
+        self.script(
+            "esac; if test -e batch;",
+            &format!(
+                r#"esac; case "$4" in *"{title}"*) cat extra; exit 0;; esac; if test -e batch;"#
+            ),
+        );
+    }
+
     fn row(&self, description: &str, amount: f64, status: &str) -> Value {
         let serial = (self.1 - "1899-12-30".parse::<chrono::NaiveDate>().unwrap()).num_days();
         let kind = if amount < 0.0 { "Despesa" } else { "Receita" };
@@ -102,6 +116,22 @@ fn provisional_member_survives_replay_but_requires_fresh_review() {
         assert!(!l.file("batch").exists());
         let next = l.0.json(&["propose"]);
         assert_eq!(next["months"][0]["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(next["months"][0]["warnings"], json!([]));
+        assert!(
+            next["months"][0]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["previously_applied"] == true)
+        );
+        assert!(
+            !l.submit(
+                json!([{"action":"post","entry":0},{"action":"post","entry":1}]),
+                true
+            )
+            .status
+            .success()
+        );
     }
 }
 
@@ -312,7 +342,7 @@ fn a_displaced_post_cannot_be_recorded_as_verified() {
 #[test]
 fn unresolved_batch_is_recovered_without_another_sheet_write() {
     let l = Ledger::new();
-    l.script("cat >batch", "cat >batch; exit 9");
+    l.script("cat >batch", "echo sent >>requests; cat >batch; exit 9");
     let out = l.submit(json!([{"action":"post","entry":0}]), true);
     assert!(!out.status.success());
     assert!(l.file("batch").exists());
@@ -325,6 +355,7 @@ fn unresolved_batch_is_recovered_without_another_sheet_write() {
     assert_eq!(p["months"][0]["entries"], json!([]));
     assert_eq!(p["months"][0]["reserved_rows"], json!([0]));
     assert_eq!(l.0.json(&["recover"])["state"], "none");
+    assert_eq!(fs::read_to_string(l.file("requests")).unwrap(), "sent\n");
 }
 
 #[test]
@@ -435,11 +466,166 @@ fn wrong_or_unchanged_sheet_after_failure_does_not_assign_a_link() {
     assert_eq!(l.0.json(&["recover"])["state"], "diverged");
     assert!(!l.0.run(&["recover", "--apply"]).status.success());
     fs::write(l.file("after"), original).unwrap();
-    assert_eq!(l.0.json(&["recover", "--apply"])["state"], "unchanged");
+    l.script("304.12", r##""#REF!""##);
+    let unchanged = l.0.json(&["recover"]);
+    assert_eq!(unchanged["state"], "unchanged");
+    assert_eq!(unchanged["opening_changed"], Value::Null);
+    assert!(!l.0.run(&["recover", "--apply"]).status.success());
+    assert_eq!(
+        l.0.json(&["recover", "--apply", "--confirm-finished"])["state"],
+        "unchanged"
+    );
+    l.script(r##""#REF!""##, "304.12");
     assert_eq!(
         l.0.json(&["propose"])["months"][0]["entries"][0]["previously_applied"],
         false
     );
+}
+
+#[test]
+fn an_edit_during_staging_is_never_overwritten() {
+    let l = Ledger::new();
+    l.script(
+        "*E11:F12) echo",
+        r#"*E11:F12)
+        echo call >>reads
+        if test "$(wc -l <reads)" -ge 4; then cp after before; fi
+        echo"#,
+    );
+    assert!(
+        !l.submit(json!([{"action":"post","entry":0}]), true)
+            .status
+            .success()
+    );
+    assert!(!l.file("batch").exists());
+    assert_eq!(l.0.json(&["recover"])["state"], "none");
+}
+
+#[test]
+fn a_changed_no_op_month_stops_the_whole_approval() {
+    use chrono::{Datelike, Months};
+    let l = Ledger::new();
+    let next =
+        l.1.with_day(1)
+            .unwrap()
+            .checked_add_months(Months::new(1))
+            .unwrap();
+    l.extra_month(next);
+    fs::copy(l.file("extra"), l.file("changed")).unwrap();
+    let mut row = l.row("Manual", -5.25, "Confirmado");
+    row[0] = json!(row[0].as_i64().unwrap() + (next - l.1).num_days());
+    l.rows("changed", vec![row]);
+    l.script("cat extra; exit 0",r#"echo read >>checks; if test "$(wc -l <checks)" -ge 3; then cat changed; else cat extra; fi; exit 0"#);
+    let p = l.0.json(&["propose"]);
+    let path = l.file("decisions");
+    fs::write(
+        &path,
+        json!({"snapshot":p["snapshot"],"action":"approve","months":[
+            {"month":p["months"][0]["month"],"decisions":[{"action":"post","entry":0}]},
+            {"month":next,"decisions":[]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let out =
+        l.0.run(&["execute", "--apply", "--decisions", path.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changed"));
+    assert!(!l.file("batch").exists());
+}
+
+#[test]
+fn an_interrupted_write_does_not_lock_unrelated_months() {
+    use chrono::{Datelike, Months};
+    let l = Ledger::new();
+    l.script("cat >batch", "cat >batch; exit 9");
+    assert!(
+        !l.submit(json!([{"action":"post","entry":0}]), true)
+            .status
+            .success()
+    );
+    let older =
+        l.1.with_day(1)
+            .unwrap()
+            .checked_sub_months(Months::new(3))
+            .unwrap();
+    l.extra_month(older);
+    assert_eq!(
+        l.0.json(&["reconcile", "--month", &older.to_string()])["review"],
+        json!([])
+    );
+    assert_eq!(
+        l.0.json(&["propose", "--month", &older.to_string()])["inspection_only"],
+        true
+    );
+    assert!(!l.0.run(&["reconcile"]).status.success());
+    l.edit("example.json", |v| v["entries"][0]["date"] = json!(older));
+    l.0.json(&["sync", "--since", &older.to_string()]);
+    assert!(
+        !l.0.run(&["reconcile", "--month", &older.to_string()])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn a_historical_review_writes_only_the_chosen_month_and_checks_later_balances() {
+    use chrono::Datelike;
+    let l = Ledger::new();
+    let previous = l.1.with_day(1).unwrap().pred_opt().unwrap();
+    let month = previous.with_day(1).unwrap().to_string();
+    l.extra_month(previous);
+    l.script(
+        "cat extra; exit 0",
+        "if test -e batch; then cat written; else cat extra; fi; exit 0",
+    );
+    l.script(
+        "then cat after; else cat before; fi",
+        "then cat before; else cat before; fi",
+    );
+    fs::copy(l.file("after"), l.file("written")).unwrap();
+    l.edit("written", |v| {
+        let date = &mut v["values"][3][0];
+        *date = json!(date.as_i64().unwrap() - (l.1 - previous).num_days());
+    });
+    l.edit("example.json", |v| {
+        v["entries"][0]["date"] = json!(previous)
+    });
+    l.0.json(&["sync"]);
+    let packet = || l.0.json(&["propose", "--review-month", &month]);
+    let proposal = packet();
+    assert_eq!(proposal["months"].as_array().unwrap().len(), 1);
+    assert_eq!(proposal["months"][0]["month"], month);
+    assert_eq!(proposal["months"][0]["entries"][0]["amount"], -412);
+    let path = l.file("review");
+    fs::write(
+        &path,
+        json!({"snapshot":proposal["snapshot"],"action":"approve",
+        "months":[{"month":month,"decisions":[{"action":"post","entry":0}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let execute = [
+        "execute",
+        "--apply",
+        "--decisions",
+        path.to_str().unwrap(),
+        "--review-month",
+        &month,
+    ];
+    assert!(!l.0.run(&execute[..4]).status.success());
+    let original = fs::read(l.file("before")).unwrap();
+    l.rows("before", vec![l.row("Later", -1.0, "Confirmado")]);
+    assert_eq!(packet()["difference_before"]["EUR"], 312);
+    assert!(!l.0.run(&execute).status.success());
+    assert!(!l.file("batch").exists());
+    fs::write(l.file("before"), original).unwrap();
+    let result = l.0.json(&execute);
+    assert_eq!(result["applied"], true);
+    assert_eq!(result["forecasts"], json!([]));
+    let batch: Value = serde_json::from_slice(&fs::read(l.file("batch")).unwrap()).unwrap();
+    assert_eq!(batch[0]["updateCells"]["start"]["sheetId"], 3);
+    assert_eq!(packet()["months"][0]["entries"], json!([]));
 }
 
 #[test]

@@ -2,19 +2,24 @@
 # run after the import, only the operator can enable writes and delivery
 set -euo pipefail
 umask 077
-flags=()
+proposal=(propose --json)
+execution=(execute --json)
 context=
 while (( $# )); do
     case "$1" in
-        --apply|--notify) flags+=("$1") ;;
+        --apply|--notify) execution+=("$1") ;;
         --context) context="${2:?missing private review context}"; shift ;;
-        *) echo "usage: finance-agent [--context FILE] [--apply] [--notify]" >&2; exit 2 ;;
+        --review-month)
+            proposal+=("--review-month=${2:?missing month}")
+            execution+=("--review-month=$2")
+            shift ;;
+        *) echo "usage: finance-agent [--context FILE] [--apply] [--notify | --review-month DATE]" >&2; exit 2 ;;
     esac
     shift
 done
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-finance propose --json >"$work/proposal"
+finance "${proposal[@]}" >"$work/proposal"
 {
     cat <<'INSTRUCTIONS'
 Review a private budget. Use no tools. Output exactly one JSON object, without Markdown.
@@ -31,11 +36,17 @@ a manual adjustment is needed, or any decision is uncertain, stop the entire run
 Otherwise return {"snapshot":"copy the provided digest","action":"approve","months":[
 {"month":"YYYY-MM-01","decisions":[]}]}. Include EVERY month in order. Approval
 includes configured receipt rules and verified bill changes. If those look wrong, defer.
+Only decide the months in months. In a historical review, balance_only_months
+already contribute to the balance and cannot receive decisions.
 For every entry in each month's entries array, reference its zero-based index
 exactly once using one of these actions (examples use illustrative indexes):
 {"action":"post","entry":0} for a new movement, optionally add a short "description".
 {"action":"match","entries":[1,2],"row":0} for one or more entries represented
 by one confirmed row of the same sign, currency and sum, within seven days.
+An entry marked previously_applied must be matched to an existing confirmed
+row again, possibly as part of a group containing a provisional reference.
+For a verified bill use pay_bill with the existing confirmed row. If no such
+match is clear, defer. Never post these entries or confirm estimates for them.
 {"action":"confirm","entry":3,"row":1} for an estimate of equal signed amount
 and currency within seven days. Never confirm a formula.
 {"action":"transfer","debit":4,"credit":5} for a verified own-account pair,
@@ -46,6 +57,9 @@ evidence that it is the payment, the same currency, full amount and a date withi
 seven days of the due date. Skip paid and financed bills. Select the unique row
 with the configured bill label. Omit row only when no such row exists. Never
 confirm a formula. Never use generic actions for a card label or reviewed rule.
+An unverified_payment warning means the planner could not establish a payment
+on its own. Resolve it with pay_bill when the unique debit, existing confirmed
+row and closed statement agree and the bank description supports payment.
 Leave open statements as estimates. Defer uncertain or partial payments.
 Defer cross_month_payment warnings for operator review. Never match a future
 confirmed row. Row indexes are zero-based in rows. Never reuse or select reserved rows.
@@ -92,4 +106,4 @@ if ! jq -se '
     exit 1
 fi
 test -s "$work/reply" || { echo "Agent returned no decision." >&2; exit 1; }
-finance execute --json --decisions "$work/reply" "${flags[@]}"
+finance "${execution[@]}" --decisions "$work/reply"

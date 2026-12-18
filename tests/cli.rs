@@ -524,13 +524,18 @@ fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
         .unwrap()
         .to_owned();
     fs::write(dir.join("notes"), "Review the combined deposit").unwrap();
-    let runner = || {
+    let runner = |flags: &[&str]| {
         let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-        Command::new("bash")
+        let bash = if cfg!(target_os = "macos") && std::path::Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "bash"
+        };
+        Command::new(bash)
             .arg("scripts/finance-agent")
             .arg("--context")
             .arg(dir.join("notes"))
-            .arg("--apply")
+            .args(flags)
             .env_clear()
             .env("TZ", &CLOCK.1)
             .env("HOME", dir)
@@ -569,7 +574,7 @@ echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"
 "#
         ),
     );
-    let out = runner();
+    let out = runner(&[]);
     assert!(
         out.status.success(),
         "{}",
@@ -583,8 +588,9 @@ echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"
     let prompt = fs::read_to_string(dir.join("model-input")).unwrap();
     assert!(prompt.contains("Review the combined deposit") && prompt.contains(&snapshot));
     assert!(!prompt.contains("private-entry"));
+    assert!(runner(&["--apply"]).status.success());
     fs::write(dir.join("tool"), "").unwrap();
-    let out = runner();
+    let out = runner(&["--apply"]);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("model diagnostics"));
@@ -592,7 +598,7 @@ echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"
         &dir.join("codex"),
         "#!/bin/sh\necho 'sensitive text' >&2\nexit 8\n",
     );
-    let out = runner();
+    let out = runner(&["--apply"]);
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive text"));
     assert!(!dir.join("batch").exists());

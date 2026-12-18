@@ -573,6 +573,57 @@ fn a_saved_booking_moved_into_the_window_is_still_claimed() -> Result<()> {
 }
 
 #[test]
+fn transfers_across_months_require_an_unclaimed_booked_counterpart() -> Result<()> {
+    let mut s = example();
+    s.entries = s.entries[2..4].to_vec();
+    let may = day(30).succ_opt().unwrap();
+    s.entries[0].date = day(30);
+    s.entries[1].date = may;
+    let mut b = Budget {
+        transfers: s.entries.iter().map(|e| e.description.clone()).collect(),
+        ..Budget::default()
+    };
+    let mut history = History::new();
+    let plan = |b: &Budget, history: &History, start, end, today| {
+        super::super::plan(&Evidence::new(&s, today), &[], b, start, end, history)
+    };
+    assert!(plan(&b, &history, day(1), day(30), may)?.review.is_empty());
+    assert!(plan(&b, &history, may, may, may)?.review.is_empty());
+    assert_eq!(
+        plan(&b, &history, day(1), day(30), day(30))?.review[0].reason,
+        Reason::UnpairedTransfer
+    );
+    history.links.push(Link {
+        entries: vec![s.entries[1].clone()],
+        row: Some(Row {
+            date: may,
+            ..row(1, 980, false)
+        }),
+        currency: Some("EUR".into()),
+        statement: None,
+    });
+    assert_eq!(
+        plan(&b, &history, day(1), day(30), may)?.review[0].reason,
+        Reason::UnpairedTransfer
+    );
+    history.links.clear();
+    b.reviewed.push(toml::from_str(
+        r#"
+        date="2028-05-01"
+        currency="EUR"
+        amount=980
+        action.transfer.debit={account="checking",id="independent"}
+        action.transfer.credit={account="savings",id="test-3"}
+    "#,
+    )?);
+    assert_eq!(
+        plan(&b, &history, day(1), day(30), may)?.review[0].reason,
+        Reason::UnpairedTransfer
+    );
+    Ok(())
+}
+
+#[test]
 fn transfer_counterparts_must_still_be_available() -> Result<()> {
     let mut s = example();
     s.entries = s.entries[2..4].to_vec();

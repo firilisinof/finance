@@ -222,7 +222,7 @@ pub fn daily(
         !options.apply || !conf.require_agent,
         "agent decisions required, use finance execute"
     );
-    let window = Window::load(conf, store, today, options.until)?;
+    let window = Window::load(conf, store, today, options.until, None)?;
     let evidence = budget::Evidence::new(&window.snapshot, today);
     let plans = window
         .months
@@ -242,6 +242,8 @@ struct Window<'a> {
     end: NaiveDate,
     cash: Vec<Row>,
     months: Vec<Month>,
+    // a historical run checks the later confirmed balances without planning their rows
+    balance_only: Vec<Month>,
 }
 
 impl<'a> Window<'a> {
@@ -250,11 +252,12 @@ impl<'a> Window<'a> {
         store: &Store,
         today: NaiveDate,
         until: Option<NaiveDate>,
+        review_month: Option<NaiveDate>,
     ) -> Result<Self> {
         crate::app::require_fresh(store, today)?;
         let book = Workbook::open(conf.sheets()?)?;
         let tabs = book.months();
-        let end = match until.or(conf.planning_end) {
+        let end = match review_month.map(|_| today).or(until).or(conf.planning_end) {
             Some(end) => end,
             None => last_day(*tabs.last().context("no budget horizon")?)?,
         };
@@ -264,7 +267,18 @@ impl<'a> Window<'a> {
         );
         let snapshot = store.review_snapshot()?;
         let history = store.history()?;
-        let first = first_month(today, &tabs);
+        let first = match review_month {
+            Some(month) => {
+                ensure!(
+                    month.day() == 1
+                        && month < today.with_day(1).context("invalid date")?
+                        && (today - month).num_days() <= 3660,
+                    "select the first day of a past month within ten years"
+                );
+                month
+            }
+            None => first_month(today, &tabs),
+        };
         let cash = earlier_cash(conf, &book, today, first)?;
         let mut months = vec![];
         let mut month = first;
@@ -274,6 +288,15 @@ impl<'a> Window<'a> {
                 .checked_add_months(Months::new(1))
                 .context("invalid date")?;
         }
+        let balance_only = if review_month.is_some() {
+            let later = months.split_off(1);
+            for m in &later {
+                store.require_settled(m.month)?;
+            }
+            later
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             conf,
             book,
@@ -283,6 +306,7 @@ impl<'a> Window<'a> {
             end,
             cash,
             months,
+            balance_only,
         })
     }
 
@@ -304,6 +328,23 @@ impl<'a> Window<'a> {
         apply: bool,
         opening: Option<&sheets::Opening>,
     ) -> Result<Daily> {
+        ensure!(self.months.len() == plans.len(), "missing monthly plan");
+        if apply
+            && opening.is_some()
+            && plans.iter().all(|p| p.review.is_empty())
+            && plans
+                .iter()
+                .any(|p| p.added != 0 || p.updated != 0 || !p.matched.is_empty())
+        {
+            let first = self.months.first().context("missing review month")?.month;
+            ensure!(
+                earlier_cash(self.conf, &self.book, self.today, first)? == self.cash,
+                "cash rows changed, request a fresh proposal"
+            );
+            self.book
+                .verify_months(self.months.iter().chain(&self.balance_only))?;
+        }
+        let historical = !self.balance_only.is_empty();
         let Self {
             conf,
             book,
@@ -314,7 +355,6 @@ impl<'a> Window<'a> {
             months,
             ..
         } = self;
-        ensure!(months.len() == plans.len(), "missing monthly plan");
         let months: Vec<_> = months.into_iter().zip(plans).collect();
         let mut review = BTreeSet::new();
         let mut batches = Vec::new();
@@ -338,7 +378,7 @@ impl<'a> Window<'a> {
             forecasts: vec![],
             notes: vec![],
         };
-        if report.review.is_empty() {
+        if report.review.is_empty() && !historical {
             let stipend = conf.stipend_label.as_ref().and_then(|label| {
                 planned
                     .iter()
@@ -376,14 +416,20 @@ impl<'a> Window<'a> {
                     .iter()
                     .filter_map(|rule| financing_note(rule, today)),
             );
-            if apply {
-                for batch in &batches {
-                    crate::app::commit(store, &book, batch, opening)?;
-                }
-                report.applied = true;
+        }
+        if apply && report.review.is_empty() {
+            for batch in &batches {
+                crate::app::commit(store, &book, batch, opening)?;
             }
+            report.applied = true;
         }
         report.summary = summary(&report);
+        if historical {
+            report.summary.push_str(&format!(
+                "\nHistorical review for {} only. No forecast.",
+                months[0].0.month
+            ));
+        }
         Ok(report)
     }
 }

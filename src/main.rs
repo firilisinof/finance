@@ -70,9 +70,18 @@ enum Action {
         /// Inspect conflicts for a single month outside the daily review window
         #[arg(long)]
         month: Option<NaiveDate>,
+        /// Review just one past month and check its effect on today's balances
+        #[arg(long, conflicts_with = "month")]
+        review_month: Option<NaiveDate>,
     },
     /// Inspect or finish an interrupted sheet batch without resending it
     Recover {
+        /// First day of the affected month, required for multiple pending batches
+        #[arg(long)]
+        month: Option<NaiveDate>,
+        /// Attest that the remote request has finished before clearing an unchanged tab
+        #[arg(long, requires = "apply")]
+        confirm_finished: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -93,6 +102,9 @@ enum Action {
         /// JSON file, or - for standard input
         #[arg(long)]
         decisions: PathBuf,
+        /// Select the same historical scope as propose --review-month
+        #[arg(long, conflicts_with = "notify")]
+        review_month: Option<NaiveDate>,
         #[arg(long)]
         apply: bool,
         #[arg(long)]
@@ -230,7 +242,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
                 "direct writes disabled in agent mode"
             );
             if *apply && conf.database.is_file() {
-                open_store(&conf, false)?.require_settled()?;
+                open_store(&conf, false)?.require_settled(*date)?;
             }
             let item = Row {
                 date: *date,
@@ -266,7 +278,10 @@ fn run(cli: &Cli) -> Result<Outcome> {
             }
             Ok(outcome)
         }
-        Action::Propose { month } => {
+        Action::Propose {
+            month,
+            review_month,
+        } => {
             ensure!(
                 cli.json,
                 "use finance propose --json and protect its output"
@@ -274,12 +289,20 @@ fn run(cli: &Cli) -> Result<Outcome> {
             let store = open_store(&conf, false)?;
             Outcome::of(match month {
                 Some(date) => agent::inspect(&conf, &store, today, *date)?,
-                None => agent::propose(&conf, &store, today)?,
+                None => agent::propose(&conf, &store, today, *review_month)?,
             })
         }
-        Action::Recover { apply } => {
-            Outcome::of(app::recover(&conf, &mut open_store(&conf, false)?, *apply)?)
-        }
+        Action::Recover {
+            month,
+            apply,
+            confirm_finished,
+        } => Outcome::of(app::recover(
+            &conf,
+            &mut open_store(&conf, false)?,
+            *month,
+            *apply,
+            *confirm_finished,
+        )?),
         Action::ReopenMatch {
             snapshot,
             month,
@@ -294,7 +317,12 @@ fn run(cli: &Cli) -> Result<Outcome> {
             *conflict,
             *apply,
         )?),
-        Action::Execute { apply, notify, .. } => {
+        Action::Execute {
+            apply,
+            notify,
+            review_month,
+            ..
+        } => {
             let telegram = if *notify {
                 Some(
                     conf.telegram_file
@@ -304,8 +332,14 @@ fn run(cli: &Cli) -> Result<Outcome> {
             } else {
                 None
             };
-            let result =
-                agent::execute(&conf, &mut open_store(&conf, false)?, today, &input, *apply)?;
+            let result = agent::execute(
+                &conf,
+                &mut open_store(&conf, false)?,
+                today,
+                *review_month,
+                &input,
+                *apply,
+            )?;
             match result {
                 agent::Outcome::Reviewed {
                     report: daily,

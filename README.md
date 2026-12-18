@@ -25,10 +25,10 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 | `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
 | `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
 | `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
-| `propose [--month DATE] --json` | Private evidence and suggestions, or inspect a single month's saved conflicts | yes | no |
-| `recover [--apply]` | Check an interrupted batch against the workbook | no | local history with `--apply` |
+| `propose [--month DATE \| --review-month DATE] --json` | Daily proposal, single-month inspection or a historical proposal | yes | no |
+| `recover [--month DATE] [--apply] [--confirm-finished]` | Check an interrupted batch against the workbook | no | local history with `--apply` |
 | `reopen-match --snapshot HASH --month DATE --conflict INDEX [--apply]` | Return one conflicting match to review | yes | local history with `--apply` |
-| `execute --decisions FILE [--apply] [--notify]` | Check an agent reply against a fresh snapshot | yes | sheet and matches with `--apply`, Telegram with `--notify` |
+| `execute --decisions FILE [--apply] [--notify \| --review-month DATE]` | Check an agent reply against a fresh snapshot | yes | sheet and matches with `--apply`, Telegram with `--notify` |
 | `daily [--apply] [--notify]` | Check all loaded months, forecast and summarize | yes | sheet and local matches with `--apply`, Telegram with `--notify` |
 | `forecast --until DATE` | Balances projected to a date | yes | no |
 | `authorize --bank NAME --country CODE --redirect URL --output FILE` | Interactive Enable Banking consent | no | bank consent and a new session file |
@@ -40,6 +40,8 @@ The table omits lock files and schema migrations. Opening an existing database c
 ## Agent review
 
 See the [workflow diagram and agent guide](docs/agent.md) to run `finance-agent` after the import. The agent can match grouped deposits, skip internal transfers, confirm estimates, post movements or ask for clarification. Finance validates every decision. Set `require_agent = true` above the first TOML section to disable direct writes. Agent previews share sensitive data with the selected model.
+
+When upgrading an existing budget, review confirmed card statement rows with the agent. Direct reconciliation now requires a verified payment link or an applicable reviewed rule before treating a statement as settled. Use [historical review](docs/agent.md#review-a-past-month) to check one older tab without disabling the agent requirement.
 
 ## Configuration
 

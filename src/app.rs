@@ -257,7 +257,10 @@ pub(crate) fn commit(
         record,
     };
     store.stage(&pending)?;
-    if let Err(error) = book.verify_opening(opening) {
+    if let Err(error) = book
+        .verify_opening(opening)
+        .and_then(|()| book.verify_unchanged(batch.before))
+    {
         // no request was sent, so a new review can start immediately
         store.complete(Some(&pending), None)?;
         return Err(error);
@@ -271,9 +274,29 @@ pub(crate) fn commit(
 }
 
 /// Inspect or finish an interrupted batch without ever resubmitting the sheet edit.
-pub fn recover(conf: &Settings, store: &mut Store, apply: bool) -> Result<serde_json::Value> {
+pub fn recover(
+    conf: &Settings,
+    store: &mut Store,
+    month: Option<NaiveDate>,
+    apply: bool,
+    confirm_finished: bool,
+) -> Result<serde_json::Value> {
     use serde_json::json;
-    let Some(pending) = store.pending()? else {
+    ensure!(
+        month.is_none_or(|m| m.day() == 1),
+        "specify the first day of a month"
+    );
+    let mut records = store.pending_batches()?;
+    if let Some(selected) = month {
+        records.retain(|p| p.month == selected);
+    }
+    if records.len() > 1 {
+        ensure!(!apply, "select one pending batch with --month");
+        return Ok(
+            json!({"state":"multiple","months":records.iter().map(|p|p.month).collect::<Vec<_>>(),"applied":false}),
+        );
+    }
+    let Some(pending) = records.pop() else {
         return Ok(json!({"state":"none","applied":false}));
     };
     let book = Workbook::open(conf.sheets()?)?;
@@ -286,17 +309,25 @@ pub fn recover(conf: &Settings, store: &mut Store, apply: bool) -> Result<serde_
     } else {
         "diverged"
     };
-    let opening_changed = !book.opening_matches(pending.opening.as_ref())?;
+    // a broken formula cannot authorize a written match, but does not hide the tab state
+    let opening_changed = book
+        .opening_matches(pending.opening.as_ref())
+        .ok()
+        .map(|same| !same);
     if apply {
         ensure!(
             state != "diverged",
             "unexpected sheet state, inspect the affected month before recovery"
         );
+        ensure!(
+            (state == "unchanged") == confirm_finished,
+            "only clear an unchanged batch with --confirm-finished after verifying the remote request ended"
+        );
         book.verify_unchanged(&current)?;
         if state == "written" {
             ensure!(
-                !opening_changed,
-                "calculated carry-in changed, inspect the original review before recovery"
+                opening_changed == Some(false),
+                "calculated carry-in unavailable or changed, inspect the original review before recovery"
             );
             book.verify_opening(pending.opening.as_ref())?;
         }

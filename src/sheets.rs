@@ -594,12 +594,20 @@ impl Month {
         use sha2::{Digest, Sha256};
         let grid = self.grid.as_array().context("missing ledger rows")?;
         let mut positions = self.positions.clone();
+        let mut kinds: Vec<_> = grid
+            .iter()
+            .map(|r| r[KIND].as_str().filter(|s| !s.is_empty()))
+            .collect();
         let mut formulas: Vec<_> = grid
             .iter()
             .map(|r| r[AMOUNT].as_str().filter(|s| !s.is_empty()))
             .collect();
         for edit in edits {
             formulas[edit.index] = edit.formula();
+            let Cell::Text(kind) = &edit.cells[KIND] else {
+                bail!("missing transaction type")
+            };
+            kinds[edit.index] = Some(kind.as_str());
             positions.push(edit.index);
         }
         positions.sort_unstable();
@@ -613,13 +621,14 @@ impl Month {
         serde_json::to_writer(
             &mut hash,
             &(
-                "finance-sheet-v1",
+                "finance-sheet-v2",
                 &self.book,
                 &self.tab,
                 self.month,
                 &grid[..FIRST_ENTRY],
                 positions,
                 rows,
+                kinds,
                 formulas,
                 helpers,
             ),
@@ -779,6 +788,22 @@ impl<'a> Workbook<'a> {
             self.recheck(before)? == *before,
             "monthly tab changed since reconciliation, re-read before applying"
         );
+        Ok(())
+    }
+
+    /// Recheck all inputs to the approved balance with a single metadata read.
+    pub(crate) fn verify_months<'m>(&self, months: impl Iterator<Item = &'m Month>) -> Result<()> {
+        ensure!(
+            self.config.book()? == self.book,
+            "workbook changed, request a fresh proposal"
+        );
+        let tabs = self.config.tabs(&self.book)?;
+        for before in months {
+            ensure!(
+                tabs.get(&before.month) == Some(&before.tab) && self.read(before.month)? == *before,
+                "monthly tab changed, request a fresh proposal"
+            );
+        }
         Ok(())
     }
 
