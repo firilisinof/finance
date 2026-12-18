@@ -5,7 +5,7 @@ use crate::{
     budget::{self, Outlook},
     config::Settings,
     report::{self, Options},
-    sheets::{self, Row},
+    sheets::{self, Row, Workbook},
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -116,7 +116,6 @@ pub fn reconcile(
     apply: bool,
 ) -> Result<Reconciliation> {
     require_fresh(store, today)?;
-    let sheet = conf.sheets()?;
     let start = month
         .unwrap_or(today)
         .with_day(1)
@@ -125,7 +124,8 @@ pub fn reconcile(
         .checked_add_months(Months::new(1))
         .and_then(|d| d.pred_opt())
         .context("month out of range")?;
-    let before = sheets::read(sheet, start)?;
+    let book = Workbook::open(conf.sheets()?)?;
+    let before = book.read(start)?;
     let plan = budget::plan(
         &store.read()?,
         &before.rows,
@@ -140,7 +140,7 @@ pub fn reconcile(
             plan.review.is_empty(),
             "review outstanding conflicts with reconcile --dry-run before applying"
         );
-        sheets::apply(sheet, &before, &plan.rows)?;
+        book.apply(&before, &plan.rows)?;
         store.record(&plan.matched)?;
     }
     Ok(Reconciliation {
@@ -175,7 +175,8 @@ pub fn estimate(sheet: &sheets::Config, item: Row, apply: bool) -> Result<Estima
             && !item.description.trim().is_empty(),
         "invalid estimate"
     );
-    let before = sheets::read(sheet, item.date)?;
+    let book = Workbook::open(sheet)?;
+    let before = book.read(item.date)?;
     if before.rows.contains(&item) {
         return Ok(Estimated {
             edits: 0,
@@ -191,7 +192,7 @@ pub fn estimate(sheet: &sheets::Config, item: Row, apply: bool) -> Result<Estima
     rows.push(item);
     let edits = sheets::validate(&before, &rows)?;
     if apply {
-        sheets::apply(sheet, &before, &rows)?;
+        book.apply(&before, &rows)?;
     }
     Ok(Estimated {
         edits,
