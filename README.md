@@ -93,6 +93,8 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
 
+Use a distinct label for each card. A label helps the agent identify a payment. Only a verified [`pay_bill` decision](docs/agent.md) can settle a full statement. Direct reconciliation flags unlinked payments for review. Open bills stay in the forecast as estimates. Use the reviewed rule below for a financed balance.
+
 ### Reviewed transactions
 
 For a confirmed same-day transfer or separate payments of the same amount, record the exact account and transaction references in the private ledger configuration. Amounts are positive minor units. Use distinct labels for the receipts.
@@ -161,5 +163,7 @@ Finance expects Portuguese month tabs like `Mar√ßo 2026`, headers `Data, Descri√
 When Enable Banking omits the bank reference on a booked transaction with remittance details, Finance creates a provisional ID from the account, booking date, signed amount and description. Each refresh rebuilds provisional records within its date range. Duplicate IDs stop the import. Check provisional matches before writing.
 
 Transactions match by account and bank reference in local history, and by date, currency and amount when reconciling existing sheet entries. Recheck ambiguous descriptions, cash, currency conversions, partial payments and manual splits. Handle variable budget reductions manually. Finance re-reads each tab before applying one batch and verifies it afterward. Google Sheets allows concurrent edits between those steps. Avoid editing during application. Separate months can succeed independently. Inspect affected tabs and preview again after a failure.
+
+You can rename an ordinary matched row when its date, signed amount, currency and confirmed status still identify it uniquely. Keep reserved labels intact. Inspect `saved_conflicts` in a fresh private proposal for changed bank evidence or missing or ambiguous rows. These conflicts block daily writes and forecasts.
 
 Finance creates the database with mode 0660, reduced by the umask, so the import and budget processes can share it through a group. Each schema change is a numbered file in `migrations/`. Finance applies the pending ones when it opens the database and refuses a database whose schema version is newer than the build supports. Back up the database through the SQLite online backup API. The database, configuration, commands and JSON output can contain private information. Never attach them to a public issue.

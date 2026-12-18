@@ -169,9 +169,36 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
                 "amount": bill.amount.checked_neg(),
                 "closed": bill.closed,
                 "financed": work.financed.contains(&id),
+                "paid": work.plan.paid.contains(&id),
                 "needs_review": bill.needs_review
             }));
         }
+        let conflicts = work
+            .conflicts
+            .iter()
+            .map(|conflict| {
+                let link = &window.history.links[conflict.link];
+                let evidence = link
+                    .entries
+                    .iter()
+                    .map(|prior| {
+                        let current = window
+                            .snapshot
+                            .entries
+                            .iter()
+                            .find(|e| e.account == prior.account && e.id == prior.id);
+                        json!({
+                            "source": accounts.iter().position(|a| a.id == prior.account),
+                            "saved_date": prior.date, "saved_amount": prior.amount,
+                            "current": current.map(|e| json!({"date":e.date,"amount":e.amount,
+                                "pending":e.pending,"description":e.description}))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({"reason":conflict.reason, "previous_row":link.row,
+                "candidate_rows":conflict.candidates, "evidence":evidence})
+            })
+            .collect::<Vec<_>>();
         let mut reserved = work.used.into_iter().collect::<Vec<_>>();
         reserved.sort_unstable();
         let suggestions = plan
@@ -188,6 +215,7 @@ pub fn propose(conf: &Settings, store: &Store, today: NaiveDate) -> Result<Value
             "rows": before.rows,
             "configured_additions": &work.plan.rows[before.rows.len()..],
             "reserved_rows": reserved,
+            "saved_conflicts": conflicts,
             "formula_rows": before.formula_rows(),
             "bills": bills,
             "suggestions": suggestions,

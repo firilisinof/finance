@@ -69,6 +69,15 @@ impl SheetCash {
 }
 
 impl Budget {
+    fn reserved(&self, currency: &str, name: &str) -> bool {
+        self.tagged_cash(currency, name)
+            || self.card_labels.values().any(|label| label == name)
+            || self
+                .reviewed
+                .iter()
+                .any(|rule| rule.reserves(currency, name))
+    }
+
     fn tagged_cash(&self, currency: &str, name: &str) -> bool {
         self.sheet_cash
             .as_ref()
@@ -83,6 +92,8 @@ pub struct Plan {
     pub matched: Vec<Entry>,
     #[serde(skip)]
     pub(crate) links: Vec<agent::Link>,
+    #[serde(skip)]
+    pub(crate) paid: std::collections::HashSet<usize>,
     pub added: usize,
     pub updated: usize,
 }
@@ -203,7 +214,11 @@ pub fn plan(
         mut used,
         financed,
         entries,
+        conflicts,
     } = agent::prepare(s, old, b, from, until, history)?;
+    if !conflicts.is_empty() {
+        return Ok(plan);
+    }
     let p = &mut plan;
     for e in entries {
         let a = account(s, &e.account)?;
@@ -216,6 +231,8 @@ pub fn plan(
             Some(Reason::MissingDescription)
         } else if b.tagged_cash(currency, name) {
             Some(Reason::CashLabel)
+        } else if b.reserved(currency, name) {
+            Some(Reason::ReservedLabel)
         } else {
             None
         };
@@ -259,7 +276,7 @@ pub fn plan(
                     && r.currency == *currency
                     && r.date == e.date
                     && r.amount == e.amount
-                    && !b.tagged_cash(currency, &r.description)
+                    && !b.reserved(currency, &r.description)
             })
             .collect();
         if !exact.is_empty() {
@@ -295,11 +312,7 @@ pub fn plan(
             .filter(|(_, r)| r.estimated && r.currency == *currency && r.description == name)
             .collect();
         if let [(i, r)] = estimates.as_slice() {
-            let bill = b.card_labels.values().any(|v| v == name);
-            if !used.insert(*i)
-                || (!bill && (r.amount != e.amount || (e.date - r.date).num_days().abs() > 7))
-                || r.amount.signum() != e.amount.signum()
-            {
+            if !used.insert(*i) || r.amount != e.amount || (e.date - r.date).num_days().abs() > 7 {
                 p.review.push(issue(Reason::EstimateMismatch));
                 continue;
             }
@@ -352,8 +365,8 @@ fn finish(
                 .push(Review::card(Reason::UnassignedCardCharges, card));
         }
     }
-    for (i, bill) in s.bills.iter().enumerate() {
-        if financed.contains(&i) || !(from..=until).contains(&bill.due) {
+    for (bill_index, bill) in s.bills.iter().enumerate() {
+        if financed.contains(&bill_index) || !(from..=until).contains(&bill.due) {
             continue;
         }
         if bill.needs_review {
@@ -376,8 +389,10 @@ fn finish(
         let value = bill.amount.checked_neg().context("invalid bill amount")?;
         match indices.as_slice() {
             [i] if !p.rows[*i].estimated => {
-                if bill.closed && p.rows[*i].amount != value {
+                if p.rows[*i].amount != value {
                     p.review.push(Review::bill(Reason::PaidAmountDiffers, bill));
+                } else if !bill.closed || !p.paid.contains(&bill_index) {
+                    p.review.push(Review::bill(Reason::UnverifiedPayment, bill));
                 }
             }
             [i] if value < 0 => {

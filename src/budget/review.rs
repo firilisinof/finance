@@ -15,6 +15,16 @@ pub enum Reason {
     MissingDescription,
     /// A bank movement carries the label reserved for sheet cash.
     CashLabel,
+    /// Only a reviewed rule or explicit card payment can use this label.
+    ReservedLabel,
+    /// A confirmed card row lacks a verified debit for this closed statement.
+    UnverifiedPayment,
+    /// A saved bank reference changed, disappeared or now overlaps a rule.
+    SavedSourceConflict,
+    /// A saved target is missing, ambiguous or has changed financial meaning.
+    SavedRowConflict,
+    /// A previously paid statement changed or disappeared.
+    SavedPaymentConflict,
     /// A configured transfer description lacks exactly one opposite movement.
     UnpairedTransfer,
     /// The amount or date differs from the version applied earlier.
@@ -35,7 +45,7 @@ pub enum Reason {
     UnverifiedStatement,
     /// No `card_labels` entry maps the card to a ledger label.
     UnmappedCard,
-    /// A confirmed bill payment differs from the closed statement.
+    /// A confirmed bill payment differs from the statement.
     PaidAmountDiffers,
     /// The bill label matches several rows, or the statement total is not a debit.
     AmbiguousBill,
@@ -54,6 +64,11 @@ impl Reason {
             Self::ZeroAmount => "zero amount",
             Self::MissingDescription => "missing description",
             Self::CashLabel => "bank movement uses the cash label",
+            Self::ReservedLabel => "reserved label needs an explicit payment or reviewed rule",
+            Self::UnverifiedPayment => "card payment needs a verified debit and closed statement",
+            Self::SavedSourceConflict => "check the bank evidence for a saved match",
+            Self::SavedRowConflict => "check the sheet row for a saved match",
+            Self::SavedPaymentConflict => "check the statement for a saved payment",
             Self::UnpairedTransfer => "transfer without exactly one counterpart",
             Self::ChangedAfterApply => "changed after it was applied",
             Self::AppliedRowMissing => "applied row no longer in the sheet",

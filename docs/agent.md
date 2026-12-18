@@ -62,7 +62,8 @@ Use zero-based indexes within each month. Copy the snapshot digest and month dat
       {"action": "match", "entries": [0, 1], "row": 0},
       {"action": "transfer", "debit": 2, "credit": 3},
       {"action": "confirm", "entry": 4, "row": 1},
-      {"action": "post", "entry": 5, "description": "Lunch"}
+      {"action": "post", "entry": 5, "description": "Lunch"},
+      {"action": "pay_bill", "entry": 6, "bill": 0, "row": 2}
     ]
   }]
 }
@@ -76,6 +77,11 @@ For example, two deposits of 320 and 417 cents can explain one confirmed row of 
 | `transfer` | Stable references, different accounts, same currency, opposite amounts and dates within three days. Neither side becomes a budget row. |
 | `confirm` | One entry must match an estimate's signed amount and currency within seven days. Keep its description, set its posting date and mark it confirmed. Formula amounts require manual review. |
 | `post` | Use the bank date, signed amount and currency. Only the description is optional. The checked label or bank description is the default. |
+| `pay_bill` | Link one stable debit to a closed, verified statement in this month's `bills` array. The debit must match the full amount and currency within seven days of the due date. |
+
+Use `pay_bill` only when the evidence identifies the payment. Select the unique row with the configured card label and matching currency. Finance preserves a confirmed row or confirms an equal estimate with the bank date. Either row must be within seven days of the debit. Omit `row` to add the payment if no such row exists. Only a new or newly confirmed payment changes the balance difference. A saved payment carries the card and due date and is checked again on replay.
+
+Skip `paid` and `financed` statements. Keep open bills estimated. A confirmed card label without a verified payment blocks the forecast. Generic actions cannot use labels reserved for cards, cash, reviewed receipts or financing. Leave partial payments to the [financing rule](../README.md#reviewed-transactions) or defer.
 
 Finance expects the differences to reach zero. Only the operator can acknowledge an explained residual in the private budget config. For example, the following entry accepts exactly three cents below the bank and cash total on one day. It leaves the ledger alone and expires the next day.
 
@@ -96,4 +102,8 @@ Each entry needs exactly one decision. A target row can be used once. If a match
 
 Finance re-reads the inputs under the job lock and checks a SHA-256 digest that includes the workbook identity, cells, bank data, budget configuration and prior matches. A digest detects stale input. It cannot authenticate the decision maker. Protect the reply file and the account that can invoke the executor.
 
-The private execution result includes proposed rows under `changes` and the projected `difference_after`. Finance checks the confirmed totals and simulates a replay for every approved month before writing the first batch. A replay must produce no edits or new conflicts. It verifies the changed rows and protected cells after each batch, then saves stable matches in SQLite. A saved match survives a row reorder. A missing target or changed source stops the run. Provisional bank references require fresh review. Different months can succeed independently. After a failure inspect the affected tabs and generate a new proposal before retrying.
+The private execution result includes proposed rows under `changes` and the projected `difference_after`. Finance checks the confirmed totals and simulates a replay for every approved month before writing the first batch. A replay must produce no edits or new conflicts. It verifies the changed rows and protected cells after each batch, then saves stable matches in SQLite. Provisional bank references require fresh review. Different months can succeed independently. After a failure inspect the affected tabs and generate a new proposal before retrying.
+
+Saved matches survive row reordering and bank description changes. Finance looks for the original row first. For an ordinary row it also accepts a unique description change with the same date, signed amount, currency and confirmed status. It preserves the new wording. A change between proposal and execution still invalidates the snapshot.
+
+When `saved_conflicts` is nonempty, defer and ask the operator to compare the saved bank evidence and `previous_row` with the current `candidate_rows` indexes. A missing row has no candidate if nothing resembles it. Finance keeps the bank entries claimed and withholds writes and forecasts even if the agent approves. Restore an accidentally removed row or correct the underlying evidence, then request a fresh proposal. An approval cannot discard a saved link.

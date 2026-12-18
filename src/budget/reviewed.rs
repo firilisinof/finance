@@ -46,6 +46,15 @@ struct Reference {
 type Key<'a> = (&'a str, &'a str);
 
 impl Reviewed {
+    pub(super) fn reserves(&self, currency: &str, name: &str) -> bool {
+        self.currency == currency
+            && match &self.action {
+                Action::Receipts(receipts) => receipts.iter().any(|r| r.label == name),
+                Action::FinancedBill { payment_label, .. } => payment_label == name,
+                Action::Transfer { .. } => false,
+            }
+    }
+
     pub fn financing(&self) -> Option<(&str, NaiveDate, i64)> {
         let Action::FinancedBill { due, statement, .. } = &self.action else {
             return None;

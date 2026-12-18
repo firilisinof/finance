@@ -636,3 +636,141 @@ fn the_agent_must_account_for_a_balance_gap_before_writing() {
     assert_eq!(applied["difference_after"]["EUR"], 6);
     assert_eq!(applied["applied"], true);
 }
+
+#[cfg(unix)]
+#[test]
+fn saved_matches_keep_manual_names_and_report_conflicts_without_writes() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let before = dir.join("before");
+    let empty = fs::read(&before).unwrap();
+    let path = dir.join("decision.json");
+    let apply = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let approve = |packet: &Value, decisions: Value| {
+        fs::write(
+            &path,
+            json!({"snapshot":packet["snapshot"],"action":"approve",
+            "months":[{"month":packet["months"][0]["month"],"decisions":decisions}]})
+            .to_string(),
+        )
+        .unwrap();
+        s.json(&apply)
+    };
+    let mut sheet: Value = serde_json::from_slice(&fs::read(dir.join("after")).unwrap()).unwrap();
+    fs::write(&before, sheet.to_string()).unwrap();
+    let saved = approve(
+        &s.json(&["propose"]),
+        json!([{"action":"match","entries":[0],"row":0}]),
+    );
+    assert_eq!(saved["applied"], true);
+    let stale = s.json(&["propose"]);
+    sheet["values"][3][1] = json!("Cafe");
+    fs::write(&before, sheet.to_string()).unwrap();
+    let fresh = s.json(&["propose"]);
+    assert_ne!(stale["snapshot"], fresh["snapshot"]);
+    assert_eq!(fresh["months"][0]["entries"], json!([]));
+    assert_eq!(fresh["months"][0]["reserved_rows"], json!([0]));
+    assert_eq!(fresh["months"][0]["rows"][0]["description"], "Cafe");
+    assert_eq!(approve(&fresh, json!([]))["applied"], true);
+    let mut other = sheet["values"][3].clone();
+    other[1] = json!("Market");
+    sheet["values"].as_array_mut().unwrap().push(other);
+    for (data, candidates) in [
+        (sheet.to_string().into_bytes(), json!([0, 1])),
+        (empty, json!([])),
+    ] {
+        fs::write(&before, data).unwrap();
+        let packet = s.json(&["propose"]);
+        assert!(!packet.to_string().contains("private-"));
+        let month = &packet["months"][0];
+        assert_eq!(month["entries"], json!([]));
+        let conflict = &month["saved_conflicts"][0];
+        assert_eq!(conflict["reason"], "saved_row_conflict");
+        assert_eq!(conflict["previous_row"]["description"], "Lunch");
+        assert_eq!(conflict["candidate_rows"], candidates);
+        assert_eq!(conflict["evidence"][0]["current"]["amount"], -412);
+        for report in [s.json(&["daily"]), approve(&packet, json!([]))] {
+            assert_eq!(report["review"][0]["reason"], "saved_row_conflict");
+            assert_eq!(report["forecasts"], json!([]));
+            assert_eq!(report["applied"], false);
+            assert_eq!(report["added"], 0);
+        }
+    }
+    assert!(!dir.join("batch").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn card_payments_require_an_explicit_decision_and_survive_a_refresh() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let config = dir.join("finance.toml");
+    let prior = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{prior}\n[budget.card_labels]\nprivate-card='Card'\n"),
+    )
+    .unwrap();
+    let fixture = dir.join("example.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
+    let today = chrono::Local::now().date_naive();
+    data["accounts"].as_array_mut().unwrap().push(json!({
+        "id":"private-card","kind":"card","name":"Example","currency":"EUR","balance":0
+    }));
+    data["bills"] = json!([{"account":"private-card","due":today,"amount":412,"closed":false}]);
+    let refresh = |data: &Value| {
+        fs::write(&fixture, data.to_string()).unwrap();
+        s.json(&["sync"]);
+        let packet = s.json(&["propose"]);
+        assert!(!packet.to_string().contains("private-"));
+        packet
+    };
+    let path = dir.join("decision.json");
+    let apply = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let prepare = |packet: &Value, choice: Value| {
+        fs::write(
+            &path,
+            json!({"snapshot":packet["snapshot"],"action":"approve",
+            "months":[{"month":packet["months"][0]["month"],"decisions":[choice]}]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let open = refresh(&data);
+    let pay = json!({"action":"pay_bill","bill":0,"entry":0});
+    for choice in [
+        json!({"action":"post","entry":0,"description":"Card"}),
+        pay.clone(),
+    ] {
+        prepare(&open, choice);
+        assert!(!s.run(&apply).status.success());
+        assert!(!dir.join("batch").exists());
+    }
+    data["bills"][0]["closed"] = json!(true);
+    let closed = refresh(&data);
+    prepare(&closed, pay);
+    let after = dir.join("after");
+    fs::write(
+        &after,
+        fs::read_to_string(&after).unwrap().replace("Lunch", "Card"),
+    )
+    .unwrap();
+    let report = s.json(&apply);
+    assert_eq!(report["applied"], true);
+    assert_eq!(report["added"], 1);
+    assert_eq!(report["difference_after"]["EUR"], 0);
+    let again = refresh(&data);
+    assert_eq!(again["months"][0]["entries"], json!([]));
+    assert_eq!(again["months"][0]["bills"][0]["paid"], true);
+    assert_eq!(
+        s.json(&["daily"])["forecasts"][0]["balances"][0]["closing"],
+        30000
+    );
+    data["bills"][0]["amount"] = json!(413);
+    let changed = refresh(&data);
+    assert_eq!(
+        changed["months"][0]["saved_conflicts"][0]["reason"],
+        "saved_payment_conflict"
+    );
+    assert_eq!(s.json(&["daily"])["forecasts"], json!([]));
+}

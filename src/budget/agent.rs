@@ -1,8 +1,8 @@
 //! Bank-backed actions. Decisions reference entries and rows in one proposal,
 //! never arbitrary cells, amounts, bank IDs or formulas.
 
-use super::{Budget, History, Plan, Row, account, finish, label, reviewed};
-use crate::{Entry, Kind, Snapshot};
+use super::{Budget, History, Plan, Reason, Review, Row, account, finish, label, reviewed};
+use crate::{Bill, Entry, Kind, Snapshot};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -12,13 +12,102 @@ use std::collections::HashSet;
 /// A transfer has no target row.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Link {
-    entries: Vec<Entry>,
-    row: Option<Row>,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) row: Option<Row>,
+    // older transfers have no stored currency
+    currency: Option<String>,
+    statement: Option<Statement>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Statement {
+    card: String,
+    due: NaiveDate,
+}
+
+impl Statement {
+    fn matches(&self, bill: &Bill) -> bool {
+        self.card == bill.account && self.due == bill.due
+    }
+}
+
+/// Indexes refer to the current sheet, never to the saved order.
+pub(crate) struct Conflict {
+    pub link: usize,
+    pub reason: Reason,
+    pub candidates: Vec<usize>,
+}
+
+fn payment_label<'a>(s: &Snapshot, b: &'a Budget, bill: &Bill, debit: &Entry) -> Option<&'a str> {
+    let card = account(s, &bill.account).ok()?;
+    let bank = account(s, &debit.account).ok()?;
+    let name = b.card_labels.get(&bill.account)?;
+    (card.kind == Kind::Card
+        && bank.kind == Kind::Bank
+        && card.currency == bank.currency
+        && bill.closed
+        && !bill.needs_review
+        && bill.amount > 0
+        && !debit.is_provisional()
+        && !debit.pending
+        && debit.amount == -bill.amount
+        && same_window(debit.date, bill.due, 7)
+        && !name.trim().is_empty()
+        && !b.transfers.contains(&debit.description)
+        && (!b.reserved(&card.currency, label(b, debit)) || name == label(b, debit))
+        && !b.tagged_cash(&card.currency, name)
+        && !b
+            .reviewed
+            .iter()
+            .any(|rule| rule.reserves(&card.currency, name))
+        && b.card_labels.values().filter(|v| *v == name).count() == 1)
+        .then_some(name)
+}
+
+impl Link {
+    fn candidates(&self, rows: &[Row]) -> Vec<usize> {
+        let Some(target) = &self.row else {
+            return vec![];
+        };
+        let mut exact = vec![];
+        let mut possible = vec![];
+        for (i, row) in rows.iter().enumerate() {
+            if row == target {
+                exact.push(i);
+            } else if (row.date == target.date
+                && row.amount == target.amount
+                && row.currency == target.currency)
+                || (row.description == target.description
+                    && (row.date == target.date || row.amount == target.amount))
+            {
+                possible.push(i);
+            }
+        }
+        if exact.is_empty() { possible } else { exact }
+    }
+
+    fn accepts(&self, b: &Budget, actual: &Row) -> bool {
+        let Some(saved) = &self.row else { return false };
+        if self.statement.is_some() {
+            return actual == saved;
+        }
+        !actual.estimated
+            && actual.date == saved.date
+            && actual.amount == saved.amount
+            && actual.currency == saved.currency
+            && !b.reserved(&saved.currency, &saved.description)
+            && !b.reserved(&actual.currency, &actual.description)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Decision {
+    PayBill {
+        entry: usize,
+        bill: usize,
+        row: Option<usize>,
+    },
     Post {
         entry: usize,
         description: Option<String>,
@@ -42,6 +131,7 @@ pub(crate) struct Work<'a> {
     pub used: HashSet<usize>,
     pub financed: HashSet<usize>,
     pub entries: Vec<&'a Entry>,
+    pub conflicts: Vec<Conflict>,
 }
 
 /// First reserve the operator's reviewed matches and verified links. Subsequent
@@ -60,39 +150,71 @@ pub(crate) fn prepare<'a>(
     };
     let mut used = HashSet::new();
     let (mut claimed, financed) = reviewed::resolve(s, b, from, until, &mut plan, &mut used);
-    for link in &history.links {
-        if !link
-            .entries
-            .iter()
-            .any(|e| (from..=until).contains(&e.date))
-        {
+    let mut conflicts = Vec::new();
+    let window = from..=until;
+    for (index, link) in history.links.iter().enumerate() {
+        let current = |prior: &Entry| {
+            s.entries
+                .iter()
+                .find(|e| e.account == prior.account && e.id == prior.id)
+        };
+        if !link.entries.iter().any(|e| {
+            window.contains(&e.date) || current(e).is_some_and(|now| window.contains(&now.date))
+        }) {
             continue;
         }
+        let first = link.entries.first().context("empty saved match")?;
+        let currency = link
+            .currency
+            .as_deref()
+            .or_else(|| link.row.as_ref().map(|r| r.currency.as_str()))
+            .or_else(|| account(s, &first.account).ok().map(|a| a.currency.as_str()));
+        let mut reason = None;
         for e in &link.entries {
-            ensure!(
-                s.entries.contains(e)
-                    && !b.exclude_accounts.contains(&e.account)
-                    && claimed.insert((&e.account, &e.id)),
-                "saved bank match changed or overlaps a rule, review the ledger"
-            );
-            if let Some(row) = &link.row {
-                ensure!(
-                    account(s, &e.account)?.currency == row.currency,
-                    "saved match currency changed"
-                );
+            // retain the claim even on conflict so this movement cannot be posted again
+            if !claimed.insert((&e.account, &e.id))
+                || b.exclude_accounts.contains(&e.account)
+                || !current(e)
+                    .is_some_and(|now| !now.pending && now.amount == e.amount && now.date == e.date)
+                || !account(s, &e.account)
+                    .is_ok_and(|a| a.kind == Kind::Bank && Some(a.currency.as_str()) == currency)
+            {
+                reason = Some(Reason::SavedSourceConflict);
             }
         }
-        if let Some(row) = &link.row {
-            let positions: Vec<_> = old
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| *r == row)
-                .map(|(i, _)| i)
-                .collect();
-            ensure!(
-                positions.len() == 1 && used.insert(positions[0]),
-                "saved sheet match missing or ambiguous, review the ledger"
-            );
+        let candidates = link.candidates(old);
+        if link.row.is_some() {
+            if let [i] = candidates.as_slice()
+                && link.accepts(b, &old[*i])
+                && used.insert(*i)
+            {
+                if let Some(statement) = &link.statement {
+                    if let Some((id, bill)) = s
+                        .bills
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| statement.matches(v))
+                        && payment_label(s, b, bill, first) == Some(&old[*i].description)
+                        && !financed.contains(&id)
+                        && reason.is_none()
+                        && plan.paid.insert(id)
+                    {
+                        continue;
+                    }
+                    reason.get_or_insert(Reason::SavedPaymentConflict);
+                }
+            } else {
+                reason.get_or_insert(Reason::SavedRowConflict);
+            }
+        }
+        if let Some(reason) = reason {
+            plan.review
+                .push(Review::entry(reason, first, currency.unwrap_or("unknown")));
+            conflicts.push(Conflict {
+                link: index,
+                reason,
+                candidates,
+            });
         }
     }
     let mut entries = Vec::new();
@@ -111,6 +233,7 @@ pub(crate) fn prepare<'a>(
         used,
         financed,
         entries,
+        conflicts,
     })
 }
 
@@ -138,6 +261,65 @@ pub(crate) fn confirmed_totals(rows: &[Row]) -> Result<[i64; 2]> {
     Ok(totals)
 }
 
+impl Plan {
+    /// A payment either links a manual row, confirms an estimate or adds one debit.
+    fn pay_bill(
+        &mut self,
+        debit: &Entry,
+        name: &str,
+        currency: &str,
+        row: Option<usize>,
+        history: &History,
+        expected: &mut [i64; 2],
+    ) -> Result<Row> {
+        let mut matching = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.currency == currency && r.description == name);
+        ensure!(
+            matching.next().map(|(i, _)| i) == row && matching.next().is_none(),
+            "select the unique bill row"
+        );
+        if let Some(i) = row {
+            let existing = &self.rows[i];
+            ensure!(
+                existing.amount == debit.amount && same_window(existing.date, debit.date, 7),
+                "row {i} does not match the payment"
+            );
+            if !existing.estimated {
+                return Ok(existing.clone());
+            }
+        }
+        ensure!(
+            !history
+                .applied
+                .contains_key(&(debit.account.clone(), debit.id.clone()))
+                && !self.rows.iter().enumerate().any(|(i, r)| Some(i) != row
+                    && r.currency == currency
+                    && r.amount == debit.amount
+                    && same_window(r.date, debit.date, 7)),
+            "possible duplicate payment"
+        );
+        let target = Row {
+            date: debit.date,
+            amount: debit.amount,
+            currency: currency.into(),
+            description: name.into(),
+            estimated: false,
+        };
+        adjust(expected, currency, debit.amount)?;
+        if let Some(i) = row {
+            self.rows[i] = target.clone();
+            self.updated += 1;
+        } else {
+            self.rows.push(target.clone());
+            self.added += 1;
+        }
+        Ok(target)
+    }
+}
+
 impl Work<'_> {
     pub(crate) fn decide(
         mut self,
@@ -148,16 +330,21 @@ impl Work<'_> {
         until: NaiveDate,
         decisions: Vec<Decision>,
     ) -> Result<Plan> {
+        if !self.conflicts.is_empty() {
+            return Ok(self.plan);
+        }
         // A matched deposit already appears in the sheet. Transfers net to zero.
         // Only new postings and confirmed estimates can change confirmed totals.
         let mut expected = confirmed_totals(&self.plan.rows)?;
         let mut claimed = HashSet::new();
-        let mut take = |index: usize| -> Result<&Entry> {
+        let mut take = |index: usize, payment: bool| -> Result<&Entry> {
             let &e = self.entries.get(index).context("unknown entry index")?;
             ensure!(claimed.insert(index), "repeated entry index {index}");
             let currency = &account(s, &e.account)?.currency;
             ensure!(
-                e.amount != 0 && !label(b, e).is_empty() && !b.tagged_cash(currency, label(b, e)),
+                e.amount != 0
+                    && !label(b, e).is_empty()
+                    && (payment || !b.reserved(currency, label(b, e))),
                 "entry {index} is not a valid bank movement"
             );
             if let Some(prior) = history.applied.get(&(e.account.clone(), e.id.clone())) {
@@ -177,10 +364,40 @@ impl Work<'_> {
             Ok(())
         };
         for decision in decisions {
+            let mut statement = None;
             let (entries, row) = match decision {
+                Decision::PayBill { entry, bill, row } => {
+                    let e = take(entry, true)?;
+                    let (id, invoice) = s
+                        .bills
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| (from..=until).contains(&v.due))
+                        .nth(bill)
+                        .context("unknown bill index")?;
+                    let name = payment_label(s, b, invoice, e).context(
+                        "payment requires a matching debit and verified closed statement",
+                    )?;
+                    let currency = &account(s, &e.account)?.currency;
+                    ensure!(
+                        !self.financed.contains(&id) && self.plan.paid.insert(id),
+                        "bill {bill} already accounted for"
+                    );
+                    if let Some(i) = row {
+                        reserve(i)?;
+                    }
+                    let target =
+                        self.plan
+                            .pay_bill(e, name, currency, row, history, &mut expected)?;
+                    statement = Some(Statement {
+                        card: invoice.account.clone(),
+                        due: invoice.due,
+                    });
+                    (vec![e.clone()], Some(target))
+                }
                 Decision::Transfer { debit, credit } => {
-                    let outgoing = take(debit)?;
-                    let incoming = take(credit)?;
+                    let outgoing = take(debit, false)?;
+                    let incoming = take(credit, false)?;
                     ensure!(
                         outgoing.account != incoming.account
                             && outgoing.amount < 0
@@ -203,13 +420,13 @@ impl Work<'_> {
                     ensure!(
                         !entries.is_empty()
                             && !target.estimated
-                            && !b.tagged_cash(&target.currency, &target.description),
+                            && !b.reserved(&target.currency, &target.description),
                         "row {row} requires a confirmed noncash match"
                     );
                     let mut group = Vec::new();
                     let mut total = 0_i64;
                     for index in entries {
-                        let e = take(index)?;
+                        let e = take(index, false)?;
                         ensure!(
                             e.amount.signum() == target.amount.signum()
                                 && account(s, &e.account)?.currency == target.currency
@@ -224,7 +441,7 @@ impl Work<'_> {
                 }
                 Decision::Confirm { entry, row } => {
                     reserve(row)?;
-                    let e = take(entry)?;
+                    let e = take(entry, false)?;
                     ensure!(
                         !self.plan.rows.iter().any(|r| !r.estimated
                             && r.date == e.date
@@ -238,7 +455,7 @@ impl Work<'_> {
                             && target.amount == e.amount
                             && target.currency == account(s, &e.account)?.currency
                             && same_window(target.date, e.date, 7)
-                            && !b.tagged_cash(&target.currency, &target.description)
+                            && !b.reserved(&target.currency, &target.description)
                             && !history
                                 .applied
                                 .contains_key(&(e.account.clone(), e.id.clone())),
@@ -251,14 +468,14 @@ impl Work<'_> {
                     (vec![e.clone()], Some(target.clone()))
                 }
                 Decision::Post { entry, description } => {
-                    let e = take(entry)?;
+                    let e = take(entry, false)?;
                     let currency = &account(s, &e.account)?.currency;
                     let name = description.as_deref().unwrap_or_else(|| label(b, e)).trim();
                     ensure!(
                         !name.is_empty()
                             && name.len() <= 512
                             && !name.chars().any(char::is_control)
-                            && !b.tagged_cash(currency, name)
+                            && !b.reserved(currency, name)
                             && !b.transfers.contains(&e.description)
                             && !history
                                 .applied
@@ -294,7 +511,13 @@ impl Work<'_> {
             self.plan.matched.extend(entries.iter().cloned());
             // temporary bank references can disappear on a subsequent refresh
             if !entries.iter().any(Entry::is_provisional) {
-                self.plan.links.push(Link { entries, row });
+                let currency = Some(account(s, &entries[0].account)?.currency.clone());
+                self.plan.links.push(Link {
+                    entries,
+                    row,
+                    currency,
+                    statement,
+                });
             }
         }
         ensure!(
