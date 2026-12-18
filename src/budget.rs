@@ -264,21 +264,14 @@ pub fn plan(
         mut used,
         financed,
         entries,
+        counterparts,
         conflicts,
     } = agent::prepare(evidence, old, b, from, until, history)?;
     if !conflicts.is_empty() {
         return Ok(plan);
     }
     let p = &mut plan;
-    let linked: std::collections::HashSet<_> = history
-        .links
-        .iter()
-        .flat_map(|l| &l.entries)
-        .chain(history.pending.values().flatten())
-        .chain(history.applied.values())
-        .map(|e| (e.account.as_str(), e.id.as_str()))
-        .collect();
-    for &e in &entries {
+    for (e, counterpart) in entries.into_iter().zip(counterparts) {
         let a = account(s, &e.account)?;
         let currency = &a.currency;
         let name = label(b, e);
@@ -299,28 +292,7 @@ pub fn plan(
             continue;
         }
         if b.transfers.contains(&e.description) {
-            // a counterpart can post in an adjacent month but cannot already be claimed
-            let pair = s
-                .entries
-                .iter()
-                .filter(|other| {
-                    !other.pending
-                        && other.date <= evidence.today
-                        && other.account != e.account
-                        && other.amount.checked_neg() == Some(e.amount)
-                        && (other.date - e.date).num_days().abs() <= 3
-                        && b.transfers.contains(&other.description)
-                        && !linked.contains(&(other.account.as_str(), other.id.as_str()))
-                        && !b.reviewed.iter().any(|rule| rule.claims(other))
-                        && s.accounts.iter().any(|o| {
-                            o.id == other.account
-                                && o.kind == Kind::Bank
-                                && o.currency == *currency
-                                && !b.exclude_accounts.contains(&o.id)
-                        })
-                })
-                .count();
-            if pair != 1 {
+            if counterpart.is_none() {
                 p.review.push(issue(Reason::UnpairedTransfer));
             }
             continue;

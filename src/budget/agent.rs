@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{Bill, Entry, Kind, Snapshot};
 use anyhow::{Context, Result, ensure};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Keep the original evidence and target, independent of sheet row order.
 /// A transfer has no target row.
@@ -130,6 +130,9 @@ pub(crate) enum Decision {
         debit: usize,
         credit: usize,
     },
+    AdjacentTransfer {
+        entry: usize,
+    },
 }
 
 impl Decision {
@@ -152,7 +155,83 @@ pub(crate) struct Work<'a> {
     pub used: HashSet<usize>,
     pub financed: HashSet<usize>,
     pub entries: Vec<&'a Entry>,
+    pub counterparts: Vec<Option<&'a Entry>>,
     pub conflicts: Vec<Conflict>,
+}
+
+/// Match only mutually unique pairs. The other end can be just outside the
+/// active month, so include reservations made by rules and links on other tabs.
+fn counterparts<'a>(
+    evidence: &Evidence<'a>,
+    b: &Budget,
+    history: &History,
+    entries: &[&'a Entry],
+    from: NaiveDate,
+    until: NaiveDate,
+) -> Vec<Option<&'a Entry>> {
+    if entries.is_empty() {
+        return vec![];
+    }
+    let s = evidence.snapshot;
+    let claimed: HashSet<_> = history
+        .links
+        .iter()
+        .flat_map(|l| &l.entries)
+        .chain(history.pending.values().flatten())
+        .chain(history.applied.values())
+        .map(|e| (e.account.as_str(), e.id.as_str()))
+        .collect();
+    let mut groups = HashMap::<_, Vec<&Entry>>::new();
+    for e in &s.entries {
+        // the reverse uniqueness check can reach three more days past the peer
+        if e.pending
+            || e.is_provisional()
+            || e.date > evidence.today
+            || e.amount == 0
+            || (from - e.date).num_days() > 6
+            || (e.date - until).num_days() > 6
+            || b.exclude_accounts.contains(&e.account)
+            || claimed.contains(&(e.account.as_str(), e.id.as_str()))
+            || b.reviewed.iter().any(|rule| rule.claims(e))
+            || e.date
+                .with_day(1)
+                .is_some_and(|m| history.pending.contains_key(&m))
+        {
+            continue;
+        }
+        let Ok(a) = account(s, &e.account) else {
+            continue;
+        };
+        if a.kind == Kind::Bank && !label(b, e).is_empty() && !b.reserved(&a.currency, label(b, e))
+        {
+            groups
+                .entry((
+                    a.currency.as_str(),
+                    e.amount,
+                    b.transfers.contains(&e.description),
+                ))
+                .or_default()
+                .push(e);
+        }
+    }
+    let unique = |e: &Entry| {
+        let key = (
+            account(s, &e.account).ok()?.currency.as_str(),
+            e.amount.checked_neg()?,
+            b.transfers.contains(&e.description),
+        );
+        let mut matches = groups
+            .get(&key)?
+            .iter()
+            .copied()
+            .filter(|other| other.account != e.account && same_window(e.date, other.date, 3));
+        let peer = matches.next()?;
+        matches.next().is_none().then_some(peer)
+    };
+    entries
+        .iter()
+        .map(|e| unique(e).filter(|peer| unique(peer) == Some(*e)))
+        .collect()
 }
 
 /// First reserve the operator's reviewed matches and verified links. Subsequent
@@ -269,11 +348,13 @@ pub(crate) fn prepare<'a>(
             }
         }
     }
+    let counterparts = counterparts(evidence, b, history, &entries, from, until);
     Ok(Work {
         plan,
         used,
         financed,
         entries,
+        counterparts,
         conflicts,
     })
 }
@@ -303,6 +384,26 @@ pub(crate) fn confirmed_totals(rows: &[Row]) -> Result<[i64; 2]> {
 }
 
 impl Plan {
+    /// Two loaded months must explicitly agree on the same pair. The earlier
+    /// plan owns its single durable link and both duplicate guards.
+    pub(crate) fn check_boundary(&mut self, previous: &Plan, boundary: NaiveDate) -> Result<()> {
+        let crosses = |link: &Link| {
+            link.row.is_none()
+                && link.entries.iter().any(|e| e.date < boundary)
+                && link.entries.iter().any(|e| e.date >= boundary)
+        };
+        let expected: Vec<_> = previous.links.iter().filter(|link| crosses(link)).collect();
+        ensure!(
+            self.links.iter().filter(|link| crosses(link)).count() == expected.len()
+                && expected.iter().all(|l| self.links.contains(l)),
+            "both months must approve the same adjacent transfer"
+        );
+        self.links.retain(|l| !crosses(l));
+        self.matched
+            .retain(|e| !expected.iter().any(|l| l.entries.contains(e)));
+        Ok(())
+    }
+
     /// A payment either links a manual row, confirms an estimate or adds one debit.
     fn pay_bill(
         &mut self,
@@ -435,6 +536,18 @@ impl Work<'_> {
                         due: invoice.due,
                     });
                     (vec![e.clone()], Some(target))
+                }
+                Decision::AdjacentTransfer { entry } => {
+                    let local = take(entry, false)?;
+                    let peer = self.counterparts[entry]
+                        .filter(|e| e.date.with_day(1) != local.date.with_day(1))
+                        .context("no unique available transfer in the adjacent month")?;
+                    let (debit, credit) = if local.amount < 0 {
+                        (local, peer)
+                    } else {
+                        (peer, local)
+                    };
+                    (vec![debit.clone(), credit.clone()], None)
                 }
                 Decision::Transfer { debit, credit } => {
                     let outgoing = take(debit, false)?;

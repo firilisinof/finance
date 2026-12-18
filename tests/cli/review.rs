@@ -569,6 +569,72 @@ fn an_interrupted_write_does_not_lock_unrelated_months() {
 }
 
 #[test]
+fn agent_checks_both_ends_of_a_month_boundary_transfer() {
+    use chrono::Datelike;
+    for historical in [false, true] {
+        let l = Ledger::new();
+        let first = l.1.with_day(1).unwrap();
+        let previous = first.pred_opt().unwrap();
+        let month = previous.with_day(1).unwrap().to_string();
+        l.extra_month(previous);
+        l.script("304.12", "300");
+        l.edit("example.json",|v|{
+            v["accounts"].as_array_mut().unwrap().push(json!({"id":"private-other","name":"Savings","kind":"bank","currency":"EUR","balance":0}));
+            v["entries"]=json!([
+                {"id":"private-out","account":"private-account","pending":false,"date":previous,"amount":-412,"description":"Transfer to savings"},
+                {"id":"private-in","account":"private-other","pending":false,"date":first,"amount":412,"description":"Transfer from checking"}
+            ]);
+        });
+        l.0.json(&["sync"]);
+        let mut propose = vec!["propose"];
+        let path = l.file("reply");
+        let mut execute = vec!["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+        if historical {
+            propose.extend(["--review-month", &month]);
+            execute.extend(["--review-month", &month]);
+        }
+        let p = l.0.json(&propose);
+        assert!(!p.to_string().contains("private-"));
+        let mut months = vec![];
+        for m in p["months"].as_array().unwrap() {
+            let e = &m["entries"][0];
+            assert_eq!(
+                e["adjacent_transfer"]["amount"],
+                -e["amount"].as_i64().unwrap()
+            );
+            assert_ne!(e["source"], e["adjacent_transfer"]["source"]);
+            months.push(
+                json!({"month":m["month"],"decisions":[{"action":"adjacent_transfer","entry":0}]}),
+            );
+        }
+        fs::write(
+            &path,
+            json!({"snapshot":p["snapshot"],"action":"approve","months":months}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(l.0.json(&execute)["applied"], true);
+        assert!(!l.file("batch").exists());
+        assert_eq!(l.0.json(&["propose"])["months"][0]["entries"], json!([]));
+        assert_eq!(
+            l.0.json(&["propose", "--review-month", &month])["months"][0]["entries"],
+            json!([])
+        );
+        let db = rusqlite::Connection::open(l.file("book.db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM agent_link", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM applied", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            2
+        );
+    }
+}
+
+#[test]
 fn a_historical_review_writes_only_the_chosen_month_and_checks_later_balances() {
     use chrono::Datelike;
     let l = Ledger::new();

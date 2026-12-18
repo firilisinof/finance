@@ -624,6 +624,95 @@ fn transfers_across_months_require_an_unclaimed_booked_counterpart() -> Result<(
 }
 
 #[test]
+fn both_sides_of_an_adjacent_transfer_must_agree_and_save_once() -> Result<()> {
+    let mut s = example();
+    s.entries = s.entries[2..4].to_vec();
+    let may = day(30).succ_opt().unwrap();
+    let b = Budget::default();
+    let history = History::new();
+    for (out, incoming) in [(day(30), may), (may, day(30))] {
+        s.entries[0].date = out;
+        s.entries[1].date = incoming;
+        let approve = |start, end| {
+            prepare(&fixture(&s), &[], &b, start, end, &history)?.decide(
+                &s,
+                &b,
+                &history,
+                start,
+                end,
+                vec![Decision::AdjacentTransfer { entry: 0 }],
+            )
+        };
+        let prior = approve(day(1), day(30))?;
+        let mut current = approve(may, may)?;
+        assert!(Plan::default().check_boundary(&prior, may).is_err());
+        assert!(current.check_boundary(&Plan::default(), may).is_err());
+        current.check_boundary(&prior, may)?;
+        assert!(current.links.is_empty() && current.matched.is_empty());
+        assert_eq!(prior.matched.len(), 2);
+        assert_eq!(prior.links.len(), 1);
+        let saved = History {
+            links: prior.links,
+            ..History::new()
+        };
+        for (start, end) in [(day(1), day(30)), (may, may)] {
+            let work = prepare(&fixture(&s), &[], &b, start, end, &saved)?;
+            assert!(work.entries.is_empty() && work.conflicts.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_adjacent_transfer_requires_mutually_unique_stable_evidence() -> Result<()> {
+    let mut base = example();
+    base.entries = base.entries[2..4].to_vec();
+    let may = day(30).succ_opt().unwrap();
+    base.entries[0].date = day(30);
+    base.entries[1].date = may;
+    for case in 0..10 {
+        let mut s = base.clone();
+        let mut b = Budget::default();
+        let mut history = History::new();
+        match case {
+            0 | 1 => s.entries.push(Entry {
+                id: "second".into(),
+                ..s.entries[case].clone()
+            }),
+            2 => s.entries[1].pending = true,
+            3 => s.entries[1].id = "provisional:sample".into(),
+            4 => s.entries[0].id = "provisional:sample".into(),
+            5 => s.accounts[1].currency = "BRL".into(),
+            6 => s.entries[1].date = day(29),
+            7 => b.exclude_accounts.push(s.entries[1].account.clone()),
+            8 => {
+                history.pending.insert(may, vec![]);
+            }
+            _ => {
+                let e = &s.entries[1];
+                history
+                    .applied
+                    .insert((e.account.clone(), e.id.clone()), e.clone());
+            }
+        }
+        let work = prepare(&fixture(&s), &[], &b, day(1), day(30), &history)?;
+        assert!(
+            work.decide(
+                &s,
+                &b,
+                &history,
+                day(1),
+                day(30),
+                vec![Decision::AdjacentTransfer { entry: 0 }]
+            )
+            .is_err(),
+            "case {case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn transfer_counterparts_must_still_be_available() -> Result<()> {
     let mut s = example();
     s.entries = s.entries[2..4].to_vec();

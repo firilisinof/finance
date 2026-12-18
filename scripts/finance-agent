@@ -4,12 +4,16 @@ set -euo pipefail
 umask 077
 proposal=(propose --json)
 execution=(execute --json)
+notify=false
+historical=false
 context=
 while (( $# )); do
     case "$1" in
-        --apply|--notify) execution+=("$1") ;;
+        --apply) execution+=("$1") ;;
+        --notify) notify=true; execution+=("$1") ;;
         --context) context="${2:?missing private review context}"; shift ;;
         --review-month)
+            historical=true
             proposal+=("--review-month=${2:?missing month}")
             execution+=("--review-month=$2")
             shift ;;
@@ -17,6 +21,10 @@ while (( $# )); do
     esac
     shift
 done
+if "$notify" && "$historical"; then
+    echo "--notify cannot be combined with --review-month" >&2
+    exit 2
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 finance "${proposal[@]}" >"$work/proposal"
@@ -51,6 +59,10 @@ match is clear, defer. Never post these entries or confirm estimates for them.
 and currency within seven days. Never confirm a formula.
 {"action":"transfer","debit":4,"credit":5} for a verified own-account pair,
 equal and opposite within three days, distinct accounts, stable references.
+{"action":"adjacent_transfer","entry":4} only when the entry's adjacent_transfer
+evidence proves an own-account transfer over a month boundary. If both months
+are being reviewed, choose adjacent_transfer for both local entries. A matching
+amount alone is insufficient. Neither side changes the sheet.
 {"action":"pay_bill","entry":6,"bill":0,"row":2} links one stable bank debit
 to a closed, verified statement in this month's zero-based bills array. Require
 evidence that it is the payment, the same currency, full amount and a date within

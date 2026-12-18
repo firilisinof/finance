@@ -228,6 +228,9 @@ pub fn propose(
                 .history
                 .applied
                 .contains_key(&(e.account.clone(), e.id.clone()));
+            let adjacent=work.counterparts[index].filter(|other|!(start..=end).contains(&other.date))
+                .map(|other|json!({"date":other.date,"source":accounts.iter().position(|a|a.id==other.account),
+                    "amount":other.amount,"currency":account.currency,"description":other.description}));
             entries.push(json!({
                 "index": index,
                 "source": source,
@@ -236,6 +239,7 @@ pub fn propose(
                 "amount": e.amount,
                 "description": e.description,
                 "alias": conf.budget.aliases.get(&e.description),
+                "adjacent_transfer": adjacent,
                 "provisional": e.is_provisional(),
                 "previously_applied": applied
             }));
@@ -435,7 +439,7 @@ pub fn execute(
         for decision in &choice.decisions {
             decision.check_date(&before.rows, today)?;
         }
-        let plan = work.decide(
+        let mut plan = work.decide(
             &window.snapshot,
             &conf.budget,
             &window.history,
@@ -444,6 +448,9 @@ pub fn execute(
             choice.decisions,
         )?;
         if plan.review.is_empty() {
+            if let Some(previous) = plans.last() {
+                plan.check_boundary(previous, start)?;
+            }
             ensure!(
                 plan.matched.iter().all(|e| e.date <= today),
                 "cannot approve a future bank movement"

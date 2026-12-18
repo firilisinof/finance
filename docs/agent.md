@@ -51,7 +51,7 @@ Use the first day of a past month to select just that tab. Check that the bank h
 finance-agent --review-month 2028-04-01 --context /private/budget-rules.txt
 ```
 
-Add `--apply` only after reviewing the preview. For a separate orchestrator, pass the same `--review-month` to both `propose` and `execute`. Only the selected tab can receive edits or links. Finance loads every later month through today for the balance check and includes those tabs in the approval digest. Intervening tabs must exist. Unresolved differences still block approval. This mode produces no daily forecast or notification.
+Add `--apply` only after reviewing the preview. For a separate orchestrator, pass the same `--review-month` to both `propose` and `execute`. Only the selected tab can receive edits. Finance loads every later month through today for the balance check and includes those tabs in the approval digest. Intervening tabs must exist. Check the current window first. Missing postings in later months can prevent the historical review from balancing. This mode produces no daily forecast or notification.
 
 ## Use another orchestrator
 
@@ -94,6 +94,7 @@ For example, two deposits of 320 and 417 cents can explain one confirmed row of 
 |---|---|
 | `match` | One or more entries must equal a confirmed noncash row in sign, total and currency. Dates may differ by up to seven days. No row changes. |
 | `transfer` | Stable references, different accounts, same currency, opposite amounts and dates within three days. Neither side becomes a budget row. |
+| `adjacent_transfer` | Approve the unique opposite booking shown in the entry's `adjacent_transfer` field. Both sides must be stable, booked and unclaimed in distinct accounts in the same currency within three days. |
 | `confirm` | One entry must match an estimate's signed amount and currency within seven days. Keep its description, set its posting date and mark it confirmed. Formula amounts require manual review. |
 | `post` | Use the bank date, signed amount and currency. Only the description is optional. The checked label or bank description is the default. |
 | `pay_bill` | Link one stable debit to a closed, verified statement in this month's `bills` array. The debit must match the full amount and currency within seven days of the due date. |
@@ -111,7 +112,7 @@ Finance expects the differences to reach zero. Only the operator can acknowledge
 
 Finance exposes today's allowance as `accepted_difference`. It includes rule-backed receipts in `configured_additions`. Defer any unexplained gap. The agent cannot override the check in its reply.
 
-Each entry needs exactly one decision. A target row can be used once. If a match spans months, requires a manual split across rows, or lacks evidence, use a single deferral.
+Each entry needs exactly one decision. A target row can be used once. For an own-account transfer over a month boundary, use `{"action":"adjacent_transfer","entry":0}` with the local entry index. Review the other account, date, amount and description. When both months are in the proposal, approve each local side. Finance records one link for the pair. For other cross-month matches, manual splits or insufficient evidence, use a single deferral.
 
 An entry marked `previously_applied` needs a confirmed match, possibly as part of a group with provisional references. It cannot create another posting or confirm an estimate. Direct reconciliation can still report `applied_row_missing` until the agent verifies the group. When separate same-day payments are indistinguishable, give their existing rows distinct descriptions and request a new proposal. Never merge unrelated payments to get past the duplicate check.
 

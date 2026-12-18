@@ -574,6 +574,10 @@ echo '{{"snapshot":"{snapshot}","action":"defer","question":"Which month?"}}' >"
 "#
         ),
     );
+    let invalid = runner(&["--notify", "--review-month", "2026-03-01"]);
+    assert!(!invalid.status.success());
+    assert!(!dir.join("model-input").exists());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--notify"));
     let out = runner(&[]);
     assert!(
         out.status.success(),
