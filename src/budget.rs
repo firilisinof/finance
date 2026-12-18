@@ -809,6 +809,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn distinct_failed_rules_on_the_same_day_are_counted_separately() -> Result<()> {
+        let b: Budget = toml::from_str(
+            r#"
+            [[reviewed]]
+            date="2025-12-22"
+            currency="EUR"
+            amount=500
+            action.receipts=[]
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.transfer.debit={account="a", id="1"}
+            action.transfer.credit={account="b", id="1"}
+            [[reviewed]]
+            date="2026-01-04"
+            currency="EUR"
+            amount=1500
+            action.transfer.debit={account="a", id="2"}
+            action.transfer.credit={account="b", id="2"}
+            "#,
+        )?;
+        let p = plan(&sample(), &[], &b, day(1), day(31), &History::new())?;
+        assert_eq!(reasons(&p), [Reason::ReviewedTransferMismatch; 2]);
+        let items: std::collections::BTreeSet<_> = p.review.iter().collect();
+        assert_eq!(items.len(), 2);
+        let json = serde_json::to_value(items)?;
+        assert_eq!(json[0]["rule"], 2);
+        assert_eq!(json[1]["rule"], 3);
+        Ok(())
+    }
+    #[test]
     fn repeated_card_check_collapses_across_months() -> Result<()> {
         let mut s = sample();
         s.accounts.push(Account {

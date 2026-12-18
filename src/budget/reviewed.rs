@@ -71,10 +71,11 @@ pub(super) fn resolve<'a>(
 ) -> (HashSet<Key<'a>>, HashSet<usize>) {
     let mut financed = HashSet::new();
     let mut claimed = HashSet::new();
-    for rule in b
+    for (index, rule) in b
         .reviewed
         .iter()
-        .filter(|r| (from..=until).contains(&r.date))
+        .enumerate()
+        .filter(|(_, r)| (from..=until).contains(&r.date))
     {
         let mut verify = |r: &'a Reference, signed: i64| {
             let unique = claimed.insert(r.key());
@@ -105,6 +106,7 @@ pub(super) fn resolve<'a>(
                         Reason::ReviewedTransferMismatch,
                         rule.date,
                         &rule.currency,
+                        index,
                     ));
                 }
             }
@@ -157,6 +159,7 @@ pub(super) fn resolve<'a>(
                         Reason::FinancedBillMismatch,
                         *due,
                         &rule.currency,
+                        index,
                     ));
                 }
             }
@@ -192,6 +195,7 @@ pub(super) fn resolve<'a>(
                         Reason::ReviewedReceiptsMismatch,
                         rule.date,
                         &rule.currency,
+                        index,
                     ));
                     continue;
                 }
