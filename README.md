@@ -131,7 +131,7 @@ Each item in the JSON `review` array has a `reason` code such as `unpaired_trans
 
 If Telegram delivery fails after the report is complete, Finance still prints the report, including whether it applied changes, and exits with status 3. Other daily run failures exit with status 1 and print nothing on standard output. A delivery timeout is ambiguous. Check the chat before retrying.
 
-Telegram receives a one-way [MarkdownV2](https://core.telegram.org/bots/api#markdownv2-style) digest. It shows current balances and spending room through each date, with projected shortfalls in bold. The CLI and JSON summary remain plain text.
+Telegram receives a one-way [MarkdownV2](https://core.telegram.org/bots/api#markdownv2-style) digest. It shows current balances and spending room through each date, with projected shortfalls in bold. If a conflict blocks the forecast, the message lists the reason and any available date and amount. Account and transaction IDs stay in the local report. Telegram shows up to six issues or notes. Run `finance daily --json` for the full list and the count of provisional matches. Those matches alone do not trigger a Telegram review prompt.
 
 Finance expects Portuguese month tabs like `Março 2026`, headers `Data, Descrição, Tipo, Situação, Valor, Moeda, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. It writes only A through F, newest first. Simple arithmetic and fixed-date NETWORKDAYS formulas are preserved. For calculated amounts only, Finance accepts decimal noise within one ten-millionth of a cent. Other expressions and edits to formula amounts require manual review.
 

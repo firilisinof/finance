@@ -1,5 +1,8 @@
 use super::{Daily, Note};
-use crate::{budget::Outlook, notify::Markdown};
+use crate::{
+    budget::{Outlook, Review},
+    notify::Markdown,
+};
 
 fn balances(message: &mut Markdown, values: &[Outlook], select: fn(&Outlook) -> i64) {
     for (i, balance) in values.iter().enumerate() {
@@ -31,6 +34,19 @@ fn note(value: &Note) -> String {
     }
 }
 
+fn blocker(issue: &Review) -> String {
+    let reason = issue.reason.describe();
+    let Some(date) = issue.date else {
+        return reason.into();
+    };
+    let date = date.format("%-d %b %Y");
+    if let (Some(currency), Some(amount)) = (&issue.currency, issue.amount) {
+        format!("{date} · {}\n  {reason}", money(currency, amount))
+    } else {
+        format!("{date} · {reason}")
+    }
+}
+
 fn bullets(message: &mut Markdown, items: impl ExactSizeIterator<Item = String>) {
     const LIMIT: usize = 6;
     let more = items.len().saturating_sub(LIMIT);
@@ -49,16 +65,9 @@ impl Daily {
         if self.review.is_empty() {
             self.forecast_message(&mut message);
         } else {
-            message.text(&format!(
-                "\n{} items need review. No writes or forecast.",
-                self.review.len()
-            ));
-        }
-        if self.provisional > 0 {
-            message.text(&format!(
-                "\nReview transactions without a bank reference ({}).",
-                self.provisional
-            ));
+            message.text("\nNo sheet changes or forecast.\n\n");
+            message.bold("Check against your sheet");
+            bullets(&mut message, self.review.iter().map(blocker));
         }
         message
     }
@@ -116,8 +125,8 @@ fn money(currency: &str, cents: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::Review;
-    use crate::report::Horizon;
+    use crate::budget::Reason;
+    use crate::report::{Horizon, summary};
 
     #[test]
     fn formats_signed_minor_units_without_rounding() {
@@ -182,6 +191,74 @@ Before stipend · 4 Apr 2026
         assert!(!message.as_str().contains("Notes"));
     }
 
+    fn conflict(reason: Reason, amount: Option<i64>) -> Review {
+        Review {
+            reason,
+            date: Some("2026-03-22".parse().unwrap()),
+            account: Some("private-account".into()),
+            entry: amount.map(|_| "private-entry".into()),
+            rule: None,
+            currency: amount.map(|_| "EUR".into()),
+            amount,
+        }
+    }
+
+    #[test]
+    fn explains_blockers_without_disclosing_references_or_provisional_matches() {
+        let mut daily = sample();
+        daily.provisional = 5;
+        daily.review = [
+            conflict(Reason::EstimateMismatch, Some(-305)),
+            conflict(Reason::UnverifiedStatement, None),
+            Review {
+                date: None,
+                ..conflict(Reason::UnassignedCardCharges, None)
+            },
+        ]
+        .into();
+        let message = daily.telegram();
+        let text = message.as_str();
+        assert!(text.contains("No sheet changes or forecast"));
+        assert!(text.contains("22 Mar 2026 · −€3\\.05\n  estimate differs"));
+        assert!(text.contains("22 Mar 2026 · statement total needs verification"));
+        assert!(text.contains("unassigned pending charges"));
+        for hidden in [
+            "private-",
+            "Current balance",
+            "Spending room",
+            "Preview",
+            "updated",
+            "bank reference",
+        ] {
+            assert!(!text.contains(hidden));
+        }
+        let json = serde_json::to_value(&daily).unwrap();
+        assert!(
+            json["review"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["entry"] == "private-entry"
+                    && r["amount"] == -305
+                    && r["reason"] == "estimate_mismatch")
+        );
+        assert_eq!(json["provisional"], 5);
+        assert!(json.get("notes").is_none());
+    }
+
+    #[test]
+    fn limits_long_lists_without_cutting_markdown_or_losing_cli_diagnostics() {
+        let mut daily = sample();
+        daily.review = (1..=300)
+            .map(|amount| conflict(Reason::AmbiguousEstimate, Some(amount)))
+            .collect();
+        let message = daily.telegram();
+        assert_eq!(message.as_str().matches("• ").count(), 6);
+        assert!(message.as_str().contains("294 more"));
+        assert!(message.as_str().chars().count() <= 4096);
+        assert_eq!(daily.review.len(), 300);
+    }
+
     #[test]
     fn shows_multiple_horizons_and_preserves_material_caveats() {
         let mut daily = sample();
@@ -212,26 +289,13 @@ Before stipend · 4 Apr 2026
     }
 
     #[test]
-    fn keeps_existing_review_counts_when_formatting_the_report() {
+    fn provisional_references_stay_in_the_local_report() {
         let mut daily = sample();
-        daily.provisional = 3;
-        assert!(
-            daily
-                .telegram()
-                .as_str()
-                .contains(r"without a bank reference \(3\)")
-        );
-        daily.review.insert(Review {
-            reason: crate::budget::Reason::UnmappedCard,
-            date: Some(daily.date),
-            account: None,
-            entry: None,
-            rule: None,
-            currency: None,
-            amount: None,
-        });
-        let message = daily.telegram();
-        assert!(message.as_str().contains("need review"));
-        assert!(!message.as_str().contains("Spending room"));
+        let ordinary = daily.telegram();
+        daily.provisional = 5;
+        daily.summary = summary(&daily);
+        assert!(daily.summary.contains("without a bank reference (5)"));
+        assert_eq!(ordinary.as_str(), daily.telegram().as_str());
+        assert_eq!(serde_json::to_value(&daily).unwrap()["provisional"], 5);
     }
 }
