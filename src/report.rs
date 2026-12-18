@@ -26,7 +26,7 @@ pub struct Daily {
     pub summary: String,
     /// Matched transactions whose bank reference is provisional.
     pub provisional: usize,
-    pub review: BTreeSet<String>,
+    pub review: BTreeSet<budget::Review>,
     pub added: usize,
     pub updated: usize,
     pub applied: bool,
@@ -184,6 +184,7 @@ pub fn daily(
     today: NaiveDate,
     options: Options,
 ) -> Result<Daily> {
+    crate::app::require_fresh(store, today)?;
     let book = Workbook::open(conf.sheets()?)?;
     let tabs = book.months();
     let end = match options.until.or(conf.planning_end) {
@@ -294,6 +295,18 @@ mod tests {
     }
 
     #[test]
+    fn daily_rejects_stale_data_before_accessing_the_sheet() -> Result<()> {
+        let conf: Settings = toml::from_str("database = ':memory:'")?;
+        let mut store = Store::open(&conf.database)?;
+        for apply in [false, true] {
+            let options = Options { apply, until: None };
+            let err = daily(&conf, &mut store, date("2026-03-01"), options).unwrap_err();
+            assert!(err.to_string().contains("data stale"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_qualifies_financed_principal_without_guessing_installments() {
         let reviewed: budget::Reviewed = toml::from_str(
             r#"
@@ -378,7 +391,16 @@ mod tests {
              Review transactions without a bank reference (2)."
         );
         report.provisional = 0;
-        report.review = ["a", "b"].map(str::to_owned).into();
+        report.review = [0, 1]
+            .map(|index| {
+                budget::Review::rule(
+                    budget::Reason::ReviewedTransferMismatch,
+                    today,
+                    "EUR",
+                    index,
+                )
+            })
+            .into();
         assert_eq!(
             summary(&report, ["Hidden.".to_owned()]),
             "Finance 2026-03-01\n2 items need review. No writes or forecast."

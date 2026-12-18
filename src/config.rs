@@ -33,11 +33,15 @@ fn resolve(path: &mut PathBuf, base: &Path) {
 
 /// Locate a parse error without echoing the offending value, which can be a secret.
 fn describe(text: &str, error: &toml::de::Error) -> String {
-    match error.span() {
-        Some(span) => {
-            let before = &text[..span.start.min(text.len())];
+    match error.span().and_then(|span| text.get(..span.start)) {
+        Some(before) => {
             let line = before.matches('\n').count() + 1;
-            let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+            let column = before
+                .rsplit_once('\n')
+                .map_or(before, |(_, tail)| tail)
+                .chars()
+                .count()
+                + 1;
             format!("invalid Finance TOML at line {line}, column {column}, check keys and types")
         }
         None => "invalid Finance TOML, check keys and types".into(),
@@ -123,6 +127,15 @@ mod tests {
             dir.path().join("pluggy.json")
         );
         Ok(())
+    }
+
+    #[test]
+    fn error_columns_count_characters_in_accented_keys() {
+        let text = "database = 'book.sqlite'\n[budget]\ncash = { \"café\" = 'secret' }";
+        let error = toml::from_str::<Settings>(text).err().unwrap();
+        let message = describe(text, &error);
+        assert!(message.contains("line 3, column 19,"), "{message}");
+        assert!(!message.contains("secret"));
     }
 
     #[test]

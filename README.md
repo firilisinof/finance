@@ -14,7 +14,7 @@ cargo run -- --config examples/fixture.toml sync --since 2026-03-01
 cargo run -- --config examples/fixture.toml transactions --json
 ```
 
-`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. Add a failing test before implementing a change. Use fake transports and invented data in tests.
+`nix flake check` builds the package and runs its tests. For development, run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. GitHub Actions runs the same checks, the tests on the declared minimum Rust version and `nix flake check`. The build links the SQLite library that pkg-config finds, which Nix supplies. Add a failing test before implementing a change. Use fake transports and invented data in tests.
 
 ## Configuration
 
@@ -125,7 +125,11 @@ Record one confirmed positive opening entry named `Cash` on that date. Tag subse
 1. Run `finance sync` with the bank config. The default overlap is 45 days. Use `--since YYYY-MM-DD` for a different start. A failed refresh blocks reconciliation while retaining cached history. Check `connections`, `status`, `balances`, `transactions --since YYYY-MM-DD` and `bills --open`. The open amounts are provisional. Missing dates, unsupported currencies, missing references and account set changes require review.
 2. With the budget config, run `finance reconcile --dry-run --json`. Pass `--month 2026-03-01` to select another month. For a planned expense try `finance estimate --date 2027-03-12 --currency EUR --amount=-35000 --description Hotel`. Inspect the result. Add `--apply` to write. An estimate can be added independently of a bank sync.
 3. Use `finance forecast --until 2027-08-31` or `finance daily --json` for all horizons. Daily includes the previous month during the first week, then the current and upcoming tabs through the configured end or last tab. Each projection starts from bank balances plus cash. It applies estimated movements and daily allowances, includes overdue expenses in the loaded months, then subtracts the reserve from the lowest projected balance. Negative remaining amounts indicate a projected shortfall. The stipend prefix selects the next estimated income for the first horizon.
-4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in `{"bot_token":"example","chat_id":"123"}`. Review items suppress daily writes and forecasts. If delivery fails after the report is complete, Finance still prints the report, including whether it applied changes, and exits with status 3. Other failures exit with status 1 and print nothing on standard output. A delivery timeout is ambiguous. Check the chat before retrying.
+4. Only after comparing previews against statements, use `finance daily --apply`. Add `--notify` to send the summary including amounts to the Telegram destination in `{"bot_token":"example","chat_id":"123"}`. Review items suppress daily writes and forecasts.
+
+Each item in the JSON `review` array has a `reason` code such as `unpaired_transfer` or `estimate_mismatch`. A transaction item also names its date, currency, amount, `account` and `entry` ID, which a `[[budget.reviewed]]` reference can use. For a failed rule, `rule` gives its position in the full `[[budget.reviewed]]` list, starting at 1.
+
+If Telegram delivery fails after the report is complete, Finance still prints the report, including whether it applied changes, and exits with status 3. Other daily run failures exit with status 1 and print nothing on standard output. A delivery timeout is ambiguous. Check the chat before retrying.
 
 Finance expects Portuguese month tabs like `Março 2026`, headers `Data, Descrição, Tipo, Situação, Valor, Moeda, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. It writes only A through F, newest first. Simple arithmetic and fixed-date NETWORKDAYS formulas are preserved. For calculated amounts only, Finance accepts decimal noise within one ten-millionth of a cent. Other expressions and edits to formula amounts require manual review.
 

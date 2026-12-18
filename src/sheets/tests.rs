@@ -204,16 +204,25 @@ fn url_file_accepts_only_sheet_links() {
     }
 }
 
+/// Writers of the fake executable exclude every test that may spawn it. On Linux
+/// a child forked by another thread can briefly inherit the open write handle,
+/// and executing the script then fails with ETXTBSY ("Text file busy").
+#[cfg(unix)]
+static SCRIPTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(unix)]
 struct FakeGog {
     root: tempfile::TempDir,
     config: Config,
+    // held while the test spawns processes
+    _spawning: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 #[cfg(unix)]
 impl FakeGog {
     fn new() -> Self {
         use std::{fs, os::unix::fs::PermissionsExt};
+        let writing = SCRIPTS.write().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let config = Config {
             gog: root.path().join("gog"),
@@ -257,7 +266,12 @@ esac"#,
         )
         .unwrap();
         fs::set_permissions(&config.gog, fs::Permissions::from_mode(0o700)).unwrap();
-        let fake = Self { root, config };
+        drop(writing);
+        let fake = Self {
+            root,
+            config,
+            _spawning: SCRIPTS.read().unwrap_or_else(|e| e.into_inner()),
+        };
         fake.write("grid", grid());
         fake.write(
             "values",

@@ -102,7 +102,7 @@ pub struct Reconciliation {
     pub edits: usize,
     pub added: usize,
     pub updated: usize,
-    pub review: Vec<String>,
+    pub review: Vec<budget::Review>,
     /// Rows that differ from the sheet.
     pub proposed: Vec<Row>,
 }
@@ -116,7 +116,6 @@ pub fn reconcile(
     apply: bool,
 ) -> Result<Reconciliation> {
     require_fresh(store, today)?;
-    let book = Workbook::open(conf.sheets()?)?;
     let start = month
         .unwrap_or(today)
         .with_day(1)
@@ -125,6 +124,7 @@ pub fn reconcile(
         .checked_add_months(Months::new(1))
         .and_then(|d| d.pred_opt())
         .context("month out of range")?;
+    let book = Workbook::open(conf.sheets()?)?;
     let before = book.read(start)?;
     let plan = budget::plan(
         &store.read()?,
@@ -207,7 +207,6 @@ pub fn forecast(
     today: NaiveDate,
     until: NaiveDate,
 ) -> Result<Vec<Outlook>> {
-    require_fresh(store, today)?;
     let preview = report::daily(
         conf,
         store,
