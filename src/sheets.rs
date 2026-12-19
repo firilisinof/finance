@@ -39,12 +39,12 @@ const HEADER_ROW: usize = 10;
 /// Grid index of the first entry, after the header and the BRL and EUR carry rows.
 const FIRST_ENTRY: usize = 3;
 const HEADER: [&str; 8] = [
-    "Data",
-    "Descrição",
-    "Tipo",
-    "Situação",
-    "Valor",
-    "Moeda",
+    "Date",
+    "Description",
+    "Type",
+    "Status",
+    "Amount",
+    "Currency",
     "BRL",
     "EUR",
 ];
@@ -67,21 +67,21 @@ struct Tab {
 }
 
 const MONTH_NAMES: [&str; 12] = [
-    "Janeiro",
-    "Fevereiro",
-    "Março",
-    "Abril",
-    "Maio",
-    "Junho",
-    "Julho",
-    "Agosto",
-    "Setembro",
-    "Outubro",
-    "Novembro",
-    "Dezembro",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
-/// The tab title for a month, such as `Março 2026`.
+/// The tab title for a month, such as `March 2026`.
 pub fn tab_title(month: NaiveDate) -> String {
     format!("{} {}", MONTH_NAMES[month.month0() as usize], month.year())
 }
@@ -114,7 +114,7 @@ fn tabs(metadata: &Value) -> Result<BTreeMap<NaiveDate, Tab>> {
         };
         ensure!(result.insert(date, tab).is_none(), "duplicate month tab");
     }
-    ensure!(!result.is_empty(), "no Portuguese monthly budget tabs");
+    ensure!(!result.is_empty(), "no English monthly budget tabs");
     Ok(result)
 }
 
@@ -127,18 +127,18 @@ fn movable_formula(expr: &str) -> bool {
     let compact = expr.replace(' ', "");
     let scalar = compact
         .strip_prefix("ARRAY_CONSTRAIN(ARRAYFORMULA(")
-        .and_then(|v| v.strip_suffix(");1;1)"))
+        .and_then(|v| v.strip_suffix("),1,1)"))
         .unwrap_or(&compact);
     if let Some(args) = scalar.strip_prefix("NETWORKDAYS(") {
         return args
             .replace("DATE(", "(")
             .bytes()
-            .all(|b| b.is_ascii_digit() || br"+-*/().,%;{}\".contains(&b));
+            .all(|b| b.is_ascii_digit() || b"+-*/().,%;{}".contains(&b));
     }
     !scalar.is_empty()
         && scalar
             .bytes()
-            .all(|b| b.is_ascii_digit() || b"+-*/().,%".contains(&b))
+            .all(|b| b.is_ascii_digit() || b"+-*/().%".contains(&b))
 }
 
 fn decode(month: NaiveDate, row: &Value, calculated: bool) -> Result<Row> {
@@ -152,14 +152,14 @@ fn decode(month: NaiveDate, row: &Value, calculated: bool) -> Result<Row> {
         .context("missing description")?
         .into();
     let positive = match row[2].as_str() {
-        Some("Receita") => true,
-        Some("Despesa") => false,
-        _ => bail!("expected Receita or Despesa"),
+        Some("Income") => true,
+        Some("Expense") => false,
+        _ => bail!("expected Income or Expense"),
     };
     let estimated = match row[3].as_str() {
-        Some("Estimado") => true,
-        Some("Confirmado") => false,
-        _ => bail!("expected Estimado or Confirmado"),
+        Some("Estimated") => true,
+        Some("Confirmed") => false,
+        _ => bail!("expected Estimated or Confirmed"),
     };
     let number = row[4]
         .as_number()
@@ -327,12 +327,12 @@ fn cells(row: &Row, original: Option<&Value>) -> Result<Vec<Cell>> {
     let mut entry = vec![
         Cell::Number((row.date - epoch()).num_days().into()),
         Cell::Text(row.description.clone()),
-        Cell::Text((if row.amount < 0 { "Despesa" } else { "Receita" }).into()),
+        Cell::Text((if row.amount < 0 { "Expense" } else { "Income" }).into()),
         Cell::Text(
             (if row.estimated {
-                "Estimado"
+                "Estimated"
             } else {
-                "Confirmado"
+                "Confirmed"
             })
             .into(),
         ),

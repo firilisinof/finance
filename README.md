@@ -92,10 +92,10 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 [budget.aliases]
 "GYM DIRECT DEBIT" = "Gym"
-"CARD PAYMENT" = "Fatura Example"
+"CARD PAYMENT" = "Example card bill"
 
 [budget.card_labels]
-"pluggy:bank:example-id" = "Fatura Example"
+"pluggy:bank:example-id" = "Example card bill"
 ```
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
@@ -137,7 +137,7 @@ action.financed_bill.debit = { account = "account-a", id = "payment" }
 action.financed_bill.card = "pluggy:bank:example-id"
 action.financed_bill.due = "2026-03-05"
 action.financed_bill.statement = 3400
-action.financed_bill.payment_label = "Fatura Example (partial)"
+action.financed_bill.payment_label = "Example card bill (partial)"
 ```
 
 Only that statement is skipped. Daily reports show the original financed principal while the rule is configured. Keep estimates for upcoming installments and fees until they appear on later statements.
@@ -182,7 +182,7 @@ If Telegram delivery fails after the report is complete, Finance still prints th
 
 Telegram receives a one-way [MarkdownV2](https://core.telegram.org/bots/api#markdownv2-style) digest. It shows current balances and spending room through each date, with projected shortfalls in bold. If a conflict blocks the forecast, the message lists the reason and any available date and amount. Account and transaction IDs stay in the local report. Telegram shows up to six issues or notes. Run `finance daily --json` for the full list and the count of provisional matches. Those matches alone do not trigger a Telegram review prompt.
 
-Finance expects Portuguese month tabs like `Março 2026`, headers `Data, Descrição, Tipo, Situação, Valor, Moeda, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. It writes only A through F, newest first. Simple arithmetic and fixed-date NETWORKDAYS formulas are preserved. For calculated amounts only, Finance accepts decimal noise within one ten-millionth of a cent. Other expressions and edits to formula amounts require manual review.
+Finance reads and writes English workbooks only. Use an English spreadsheet locale for decimal points and comma-separated function arguments. Use month tabs like `March 2026`, headers `Date, Description, Type, Status, Amount, Currency, BRL, EUR` on row 10, carry rows 11 and 12, and paired helper formulas in G and H. Use `Income` or `Expense` for Type and `Confirmed` or `Estimated` for Status. Update formulas, validation rules, and configured labels to match before enabling writes. Finance writes only A through F, newest first. Simple arithmetic and fixed-date `NETWORKDAYS` formulas are preserved. For calculated amounts only, Finance accepts decimal noise within one ten-millionth of a cent. Other expressions and edits to formula amounts require manual review.
 
 When Enable Banking omits the bank reference on a booked transaction with remittance details, Finance creates a provisional ID from the account, booking date, signed amount and description. Each refresh rebuilds provisional records within its date range. Duplicate IDs stop the import. Check provisional matches before writing.
 

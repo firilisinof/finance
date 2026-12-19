@@ -48,7 +48,7 @@ impl Ledger {
 
     fn row(&self, description: &str, amount: f64, status: &str) -> Value {
         let serial = (self.1 - "1899-12-30".parse::<chrono::NaiveDate>().unwrap()).num_days();
-        let kind = if amount < 0.0 { "Despesa" } else { "Receita" };
+        let kind = if amount < 0.0 { "Expense" } else { "Income" };
         json!([
             serial,
             description,
@@ -108,7 +108,7 @@ fn provisional_member_survives_replay_but_requires_fresh_review() {
         data["entries"].as_array_mut().unwrap().push(second);
     });
     l.0.json(&["sync"]);
-    l.rows("before", vec![l.row("Joint deposit", 7.37, "Confirmado")]);
+    l.rows("before", vec![l.row("Joint deposit", 7.37, "Confirmed")]);
     let choice = json!([{"action":"match","entries":[0,1],"row":0}]);
     for _ in 0..2 {
         let result = l.apply(choice.clone());
@@ -148,7 +148,7 @@ fn selecting_two_estimates_preserves_their_identities() {
         data["entries"].as_array_mut().unwrap().push(second);
     });
     l.0.json(&["sync"]);
-    for (name, status) in [("before", "Estimado"), ("after", "Confirmado")] {
+    for (name, status) in [("before", "Estimated"), ("after", "Confirmed")] {
         l.rows(
             name,
             vec![l.row("Lunch", -6.5, status), l.row("Lunch", -4.0, status)],
@@ -165,7 +165,7 @@ fn selecting_two_estimates_preserves_their_identities() {
 fn match_only_keeps_manual_order_including_duplicates() {
     let l = Ledger::new();
     use chrono::Datelike;
-    let mut early = l.row("Coffee", -1.0, "Estimado");
+    let mut early = l.row("Coffee", -1.0, "Estimated");
     let mut later = early.clone();
     let start = early[0].as_i64().unwrap() - i64::from(l.1.day0());
     early[0] = json!(start);
@@ -176,7 +176,7 @@ fn match_only_keeps_manual_order_including_duplicates() {
             later,
             early.clone(),
             early,
-            l.row("Lunch", -4.12, "Confirmado"),
+            l.row("Lunch", -4.12, "Confirmed"),
         ],
     );
     let result = l.apply(json!([{"action":"match","entries":[0],"row":3}]));
@@ -263,7 +263,7 @@ fn omitted_bookings_survive_in_history_but_cannot_validate_a_saved_payment() {
         data["bills"] = json!([{"account":"card","due":l.1,"amount":412,"closed":true}]);
     });
     l.0.json(&["sync"]);
-    l.rows("after", vec![l.row("Card", -4.12, "Confirmado")]);
+    l.rows("after", vec![l.row("Card", -4.12, "Confirmed")]);
     l.script("cat >batch", "cat >batch; exit 9");
     let result = l.submit(json!([{"action":"pay_bill","entry":0,"bill":0}]), true);
     assert!(!result.status.success());
@@ -512,7 +512,7 @@ fn a_changed_no_op_month_stops_the_whole_approval() {
             .unwrap();
     l.extra_month(next);
     fs::copy(l.file("extra"), l.file("changed")).unwrap();
-    let mut row = l.row("Manual", -5.25, "Confirmado");
+    let mut row = l.row("Manual", -5.25, "Confirmed");
     row[0] = json!(row[0].as_i64().unwrap() + (next - l.1).num_days());
     l.rows("changed", vec![row]);
     l.script("cat extra; exit 0",r#"echo read >>checks; if test "$(wc -l <checks)" -ge 3; then cat changed; else cat extra; fi; exit 0"#);
@@ -681,7 +681,7 @@ fn a_historical_review_writes_only_the_chosen_month_and_checks_later_balances() 
     ];
     assert!(!l.0.run(&execute[..4]).status.success());
     let original = fs::read(l.file("before")).unwrap();
-    l.rows("before", vec![l.row("Later", -1.0, "Confirmado")]);
+    l.rows("before", vec![l.row("Later", -1.0, "Confirmed")]);
     assert_eq!(packet()["difference_before"]["EUR"], 312);
     assert!(!l.0.run(&execute).status.success());
     assert!(!l.file("batch").exists());

@@ -20,23 +20,14 @@ fn fixture() -> Sandbox {
     let mut grid: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
     grid["values"].as_array_mut().unwrap().insert(
         3,
-        json!([
-            day,
-            "Cash",
-            "Receita",
-            "Confirmado",
-            25,
-            "EUR",
-            "=A1",
-            "=A1"
-        ]),
+        json!([day, "Cash", "Income", "Confirmed", 25, "EUR", "=A1", "=A1"]),
     );
     fs::write(dir.join("before"), grid.to_string()).unwrap();
     grid["values"][4] = json!([
         day,
         "Bakery (Cash)",
-        "Despesa",
-        "Confirmado",
+        "Expense",
+        "Confirmed",
         2.45,
         "EUR",
         "=A1",
@@ -103,8 +94,8 @@ fn report_cash_before_bank_refresh_then_retry_without_double_spending() {
         values[1]["userEnteredValue"]["stringValue"],
         "Bakery (Cash)"
     );
-    assert_eq!(values[2]["userEnteredValue"]["stringValue"], "Despesa");
-    assert_eq!(values[3]["userEnteredValue"]["stringValue"], "Confirmado");
+    assert_eq!(values[2]["userEnteredValue"]["stringValue"], "Expense");
+    assert_eq!(values[3]["userEnteredValue"]["stringValue"], "Confirmed");
     assert_eq!(values[4]["userEnteredValue"]["numberValue"], 2.45);
     let retry = accepted(&s, &["--apply"]);
     assert_eq!(retry["already_recorded"], true);
@@ -212,8 +203,8 @@ fn cash_checks_prior_months_and_does_not_spend_a_later_deposit() {
         json!([
             serial(opening),
             "Cash",
-            "Receita",
-            "Confirmado",
+            "Income",
+            "Confirmed",
             1,
             "EUR",
             "=A1",
@@ -226,8 +217,8 @@ fn cash_checks_prior_months_and_does_not_spend_a_later_deposit() {
     grid["values"][3] = json!([
         serial(now),
         "Top up (Cash)",
-        "Receita",
-        "Confirmado",
+        "Income",
+        "Confirmed",
         5,
         "EUR",
         "=A1",
