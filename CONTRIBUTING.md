@@ -4,7 +4,7 @@ Finance handles real bank data for one person. Changes favor refusing to act ove
 
 ## Environment
 
-`nix develop` provides Rust, rustfmt, clippy, jq, pkg-config and SQLite. The Nix build links the SQLite library that pkg-config finds. Outside Nix, install jq, pkg-config, the SQLite development library and Rust at or above the `rust-version` in `Cargo.toml`.
+`nix develop` provides Rust, rustfmt, clippy, pkg-config and SQLite. The Nix build links the SQLite library that pkg-config finds. Outside Nix, install pkg-config, the SQLite development library and Rust at or above the `rust-version` in `Cargo.toml`.
 
 ## Checks
 

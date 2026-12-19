@@ -29,8 +29,8 @@ pub struct Budget {
 #[serde(deny_unknown_fields)]
 pub struct SheetCash {
     pub from: NaiveDate,
-    currency: String,
-    label: String,
+    pub(crate) currency: String,
+    pub(crate) label: String,
 }
 
 impl SheetCash {
@@ -40,7 +40,7 @@ impl SheetCash {
         currency == self.currency && (name == label || name.ends_with(&format!("({label})")))
     }
 
-    fn amount(&self, rows: &[Row], today: NaiveDate) -> Result<i64> {
+    pub(crate) fn amount(&self, rows: &[Row], today: NaiveDate) -> Result<i64> {
         ensure!(
             !self.label.trim().is_empty()
                 && matches!(self.currency.as_str(), "EUR" | "BRL")
