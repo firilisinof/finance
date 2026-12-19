@@ -25,6 +25,9 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 | `balances`, `transactions [--since DATE]`, `bills [--open]` | Cached bank data in minor units | no | no |
 | `reconcile [--month DATE] [--dry-run \| --apply]` | Compare one month with the sheet | yes | sheet and local matches with `--apply` |
 | `estimate --date DATE --amount CENTS --currency CODE --description TEXT [--apply]` | Add one planned row | no | sheet with `--apply` |
+| `agent [--context FILE] [--apply] [--notify \| --review-month DATE]` | Run a fresh Codex review and validate the reply | yes | sheet and matches with `--apply`, Telegram with `--notify` |
+| `review` | Read the last saved report and any question | no | no |
+| `execute --cash [--apply]` | Accept one user-reported cash expense from an interactive agent on stdin | no | sheet and recovery record with `--apply` |
 | `propose [--month DATE \| --review-month DATE] --json` | Daily proposal, single-month inspection or a historical proposal | yes | no |
 | `recover [--month DATE] [--apply] [--confirm-finished]` | Check an interrupted batch against the workbook | no | local history with `--apply` |
 | `reopen-match --snapshot HASH --month DATE --conflict INDEX [--apply]` | Return one conflicting match to review | yes | local history with `--apply` |
@@ -35,11 +38,11 @@ Run `nix build` to build the package or `nix flake check` to check the flake and
 
 Add `--json` for machine-readable output. The sync date uses the machine's local time. If midnight passes after a sync, run `sync` again before using `reconcile`, `daily` or `forecast`.
 
-The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`, including during previews. The executor reads the bounded reply before taking the lock.
+The table omits lock files and schema migrations. Opening an existing database can apply pending migrations, even for a query. The commands `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`, including during previews. The executor reads the bounded reply before taking the lock. `agent` releases the lock while waiting for Codex.
 
 ## Agent review
 
-See the [workflow diagram and agent guide](docs/agent.md) to run `finance-agent` after the import. The agent can match grouped deposits, skip internal transfers, confirm estimates, post movements or ask for clarification. Finance validates every decision. Set `require_agent = true` above the first TOML section to disable direct writes. Agent previews share sensitive data with the selected model.
+See the [workflow diagram and agent guide](docs/agent.md) to run `finance agent` after the import. Use `finance review` for the latest saved result. The agent can match grouped deposits, skip internal transfers, confirm estimates, post movements or ask for clarification. Finance validates every decision. Set `require_agent = true` above the first TOML section to block unreviewed bank reconciliation and estimate writes. Agent previews share sensitive data with the selected model.
 
 When upgrading an existing budget, review confirmed card statement rows with the agent. Direct reconciliation now requires a verified payment link or an applicable reviewed rule before treating a statement as settled. Use [historical review](docs/agent.md#review-a-past-month) to check one older tab without disabling the agent requirement.
 
@@ -155,6 +158,8 @@ action.adjacent_debit.resolution.payment = "March card payment"
 For an unrelated debit, replace the last line with `action.adjacent_debit.resolution = "unrelated"`. The bill stays estimated and the debit still needs a decision. A provisional bank reference cannot clear the warning. Check both tabs before applying. Finance checks the manual row when it loads the debit month.
 
 ### Cash recorded on the sheet
+
+Tell your interactive agent what you spent. For example, “Record €2.45 in cash at the bakery today.” The agent can [submit the purchase](docs/agent.md#record-a-cash-purchase) without a fresh bank import. Finance tags the confirmed expense and checks your remaining cash. The scheduled reviewer cannot invent cash purchases.
 
 To use the sheet for cash on hand, remove the static cash amount for that currency and add the following under `[budget]`.
 

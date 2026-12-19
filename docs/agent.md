@@ -25,10 +25,10 @@ Keep the existing bank import separate. After a successful sync, run the agent w
 ```sh
 umask 077
 export FINANCE_CONFIG=/private/budget.toml
-finance-agent --context /private/budget-rules.txt > /private/preview.json
+finance agent --json --context /private/budget-rules.txt > /private/preview.json
 ```
 
-The [runner](../scripts/finance-agent) needs Bash, core utilities, Finance, jq and Codex CLI. The Nix package supplies Bash and jq. Include core utilities, Finance and Codex CLI on the service's `PATH`. Use a dedicated Codex login with no banking credentials. With Codex CLI 0.174.0, initialize it once as the user that runs the review.
+The [runner](../src/runner.rs) is part of the Finance binary. Put Codex CLI on the service's `PATH`. Set `FINANCE_AGENT_CONTEXT` for a default private guidance file. An explicit `--context` overrides it. Use a dedicated Codex login with no banking credentials. With Codex CLI 0.174.0, initialize it once as the user that runs the review.
 
 ```sh
 umask 077
@@ -43,12 +43,30 @@ The agent reviews a fresh snapshot each time. Pass `--apply` to allow a successf
 
 When the agent defers, the local result contains `question`, `applied: false`, and no forecast. An optional Telegram notice directs the operator to that result. Add the answer to the trusted context and run again. A missing, malformed or stale decision never falls back to automatic application.
 
+## Read the last report
+
+Use `finance review` to see the date, summary and any question. It reads `latest.json` beside the configured database. It works offline and never starts a new model review. Check the date since a failed run may leave an older report. `finance review --json` returns the complete private report.
+
+When upgrading a scheduled job, replace `finance-agent` with `finance agent --json` and `finance-review` with `finance review`. The scheduler owns the saved report. Capture the JSON in a private temporary file and replace `latest.json` only after validating the result. A manual preview leaves the saved report alone.
+
+## Record a cash purchase
+
+An interactive agent can record a purchase the user explicitly reports, such as “Log €2.45 at the bakery, paid in cash on March 15, 2026.” The agent resolves the date, description and currency, then previews one JSON object on standard input using `finance execute --cash --json`.
+
+```json
+{"date":"2026-03-15","description":"Bakery","currency":"EUR","spent":245}
+```
+
+Use a positive integer in minor units. Leave the configured cash label out of the description. Finance adds it and writes a confirmed expense in the correct monthly tab. A configured sheet cash opening and an initialized database are required. No same-day bank refresh or additional Codex call is needed.
+
+Check `cash_after` and `already_recorded`. For an authorized purchase, pass the same input with `--apply`. A matching entry is a no-op. An ambiguous entry, insufficient cash or an unresolved batch stops the write. A timeout requires [checking recovery](#recover-an-interrupted-batch) before retrying. This separate input mode cannot be selected by a bank review reply, combined with `--decisions`, or sent to Telegram.
+
 ## Review a past month
 
 Use the first day of a past month to select just that tab. Check that the bank history covers the requested dates. The same `require_agent` setting and payment checks apply.
 
 ```sh
-finance-agent --review-month 2028-04-01 --context /private/budget-rules.txt
+finance agent --review-month 2028-04-01 --context /private/budget-rules.txt
 ```
 
 Add `--apply` only after reviewing the preview. For a separate orchestrator, pass the same `--review-month` to both `propose` and `execute`. Only the selected tab can receive edits. Finance loads every later month through today for the balance check and includes those tabs in the approval digest. Intervening tabs must exist. Check the current window first. Missing postings in later months can prevent the historical review from balancing. This mode produces no daily forecast or notification.

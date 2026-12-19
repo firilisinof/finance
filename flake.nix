@@ -24,12 +24,14 @@
         {
           inherit finance;
           agent-start = pkgs.runCommand "finance-agent-start" { } ''
-            # A service may have no Bash on PATH. Fail before opening a database.
+            # Validation must work in the service before opening a database or starting Codex.
             rc=0
-            env -i PATH=/nonexistent ${finance}/bin/finance-agent --notify --review-month 2000-01-01 2>error || rc=$?
+            env -i PATH=/nonexistent ${finance}/bin/finance agent --notify --review-month 2000-01-01 2>error || rc=$?
             cat error
             test "$rc" = 2
-            grep -Fq -- '--notify cannot be combined with --review-month' error
+            grep -Fq -- '--notify' error
+            grep -Fq -- '--review-month' error
+            env -i PATH=/nonexistent ${finance}/bin/finance review --help > /dev/null
             touch "$out"
           '';
         }
@@ -44,7 +46,6 @@
             rust-analyzer
             pkg-config
             sqlite
-            jq
           ];
         };
       });

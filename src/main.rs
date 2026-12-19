@@ -1,3 +1,5 @@
+mod runner;
+
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate};
 use clap::{Parser, Subcommand};
@@ -34,6 +36,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Read the last saved report without starting a new review
+    Review,
+    /// Ask Codex to review the current proposal. Defaults to preview
+    Agent {
+        /// Private operator guidance to include with the proposal
+        #[arg(long, env = "FINANCE_AGENT_CONTEXT", hide_env_values = true)]
+        context: Option<PathBuf>,
+        /// Review just one past month and check today's balances
+        #[arg(long, conflicts_with = "notify")]
+        review_month: Option<NaiveDate>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        notify: bool,
+    },
     /// Interactively authorize a personal Enable Banking session
     Authorize {
         #[arg(long)]
@@ -97,11 +114,14 @@ enum Action {
         #[arg(long)]
         apply: bool,
     },
-    /// Validate one complete agent reply, previewing unless --apply is given
+    /// Check agent input and preview it unless --apply is given
     Execute {
         /// JSON file, or - for standard input
-        #[arg(long)]
-        decisions: PathBuf,
+        #[arg(long, required_unless_present = "cash")]
+        decisions: Option<PathBuf>,
+        /// Read one explicitly user-reported cash expense from standard input
+        #[arg(long, conflicts_with_all = ["decisions", "review_month", "notify"])]
+        cash: bool,
         /// Select the same historical scope as propose --review-month
         #[arg(long, conflicts_with = "notify")]
         review_month: Option<NaiveDate>,
@@ -153,6 +173,7 @@ impl Action {
         matches!(
             self,
             Self::Sync { .. }
+                | Self::Agent { .. }
                 | Self::Propose { .. }
                 | Self::ReopenMatch { .. }
                 | Self::Recover { .. }
@@ -206,7 +227,34 @@ fn read_decisions(decisions: &std::path::Path) -> Result<Vec<u8>> {
 fn run(cli: &Cli) -> Result<Outcome> {
     // a slow or stalled producer must not hold up the scheduled import
     let input = match &cli.command {
-        Action::Execute { decisions, .. } => read_decisions(decisions)?,
+        Action::Agent {
+            context,
+            review_month,
+            notify,
+            ..
+        } => {
+            let proposal = {
+                let conf = Settings::load(&cli.config)?;
+                ensure!(
+                    !notify || conf.telegram_file.is_some(),
+                    "missing Telegram configuration"
+                );
+                let _lock = JobLock::acquire(&conf.database)?;
+                agent::propose(
+                    &conf,
+                    &open_store(&conf, false)?,
+                    Local::now().date_naive(),
+                    *review_month,
+                )?
+            };
+            // Release the lock during inference. Reload the config and the evidence below.
+            runner::review(&proposal, context.as_deref())?
+        }
+        Action::Execute { decisions, .. } => read_decisions(
+            decisions
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("-")),
+        )?,
         _ => vec![],
     };
     let conf = Settings::load(&cli.config)?;
@@ -217,6 +265,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
         .transpose()?;
     let today = Local::now().date_naive();
     match &cli.command {
+        Action::Review => Outcome::of(runner::saved(&conf.database)?),
         Action::Authorize {
             bank,
             country,
@@ -318,6 +367,21 @@ fn run(cli: &Cli) -> Result<Outcome> {
             *apply,
         )?),
         Action::Execute {
+            cash: true, apply, ..
+        } => Outcome::of(app::cash_expense(
+            &conf,
+            &mut open_store(&conf, false)?,
+            today,
+            &input,
+            *apply,
+        )?),
+        Action::Agent {
+            apply,
+            notify,
+            review_month,
+            ..
+        }
+        | Action::Execute {
             apply,
             notify,
             review_month,
@@ -435,6 +499,8 @@ fn main() -> ExitCode {
         Ok(outcome) => {
             if cli.json {
                 println!("{}", outcome.value);
+            } else if matches!(cli.command, Action::Review | Action::Agent { .. }) {
+                runner::display(&outcome.value);
             } else {
                 display(&outcome.value);
             }

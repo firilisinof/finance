@@ -13,6 +13,9 @@ use chrono::{Datelike, Days, Months, NaiveDate};
 use serde::Serialize;
 use std::{collections::BTreeMap, fs::File, os::unix::fs::OpenOptionsExt, path::Path};
 
+mod cash;
+pub use cash::cash_expense;
+
 /// Default overlap with the previous import, long enough for late bookings.
 pub const SYNC_OVERLAP_DAYS: u64 = 45;
 

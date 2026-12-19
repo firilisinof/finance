@@ -21,6 +21,9 @@ flowchart LR
     Q --> A[AI agent]
     A -->|decisions| X[finance execute]
     X -->|validated plans| R
+    U[User reports cash purchase] --> I[Interactive agent]
+    I --> K[finance execute --cash]
+    K -->|validated cash expense| SH
     R -->|verified batch| SH
     R -->|applied matches| DB
     R -->|daily plan without blockers| F["budget::forecast"]
@@ -30,13 +33,15 @@ flowchart LR
     D -->|daily with notify| TG[Telegram]
 ```
 
-Two processes share the database. The import process (`finance sync`) holds the bank credentials and writes the imported records to SQLite. The budget process (`reconcile`, `estimate`, `daily`, `forecast`) holds the Google login. It reads bank data from SQLite and records matches there after each successful monthly apply. An estimate can run independently of bank data. Neither process needs the other's secrets.
+Two processes share the database. The import process (`finance sync`) holds the bank credentials and writes the imported records to SQLite. The budget process (`agent`, `execute`, `reconcile`, `estimate`, `daily`, `forecast`) holds the Google login. It reads bank data from SQLite and records matches there after each successful monthly apply. An estimate can run independently of bank data. Neither process needs the other's secrets.
 
 ## Modules
 
 | Module | Responsibility |
 |---|---|
 | `main.rs` | Parse CLI arguments, acquire the job lock, dispatch commands and report results |
+| `runner` | Isolate the Codex review, validate its events and read saved reports |
+| `app::cash` | Validate a user-reported purchase and apply it through the existing batch journal |
 | `lib.rs` | Define the shared records `Account`, `Entry`, `Bill` and `Snapshot` |
 | `config` | Load settings, resolve file paths and fetch configured sources |
 | `app` | Check freshness, define the job lock and coordinate sync, reconciliation, estimates and forecasts |
@@ -59,9 +64,9 @@ Tests use closures for Enable Banking and Telegram, the `Api` trait for Pluggy a
 - **Currencies.** Bank accounts and ledger rows use EUR or BRL. Each currency has its own forecast.
 - **Fail closed.** A provider error, an incomplete page sequence, a changed account set or a stale refresh stops the run. Once a refresh begins, a failure leaves cached history unavailable for reconciliation and forecasts until a successful sync. Rejecting a future start date leaves readiness unchanged.
 - **IDs.** Finance prefixes account IDs by provider (`enable:<hash>:<currency>`, `pluggy:<alias>:<id>`). Transaction IDs are unique per account. When Enable Banking supplies remittance details without a bank reference, the ID is a hash prefixed with `provisional:`, and each refresh rebuilds those entries within its date range.
-- **Review items.** With `require_agent = true`, only `execute` can write through the CLI. A conflict blocks `reconcile --apply` for the selected month. A conflict in any month of a daily run blocks all its sheet writes and forecasts. A provisional match alone does not block the run.
+- **Review items.** With `require_agent = true`, `agent` and `execute --decisions` verify bank decisions before writing. Only the explicit `execute --cash` input accepts user-reported cash expenses. A conflict blocks `reconcile --apply` for the selected month. A conflict in any month of a daily run blocks all its sheet writes and forecasts. A provisional match alone does not block the run.
 - **Sheet edits.** Finance writes only changed rows in columns A to F and keeps formulas it can move safely. It checks the workbook and tab IDs and reads the tab immediately before and after each batch. Google Sheets has no compare-and-swap, so someone can still edit the sheet between the read and the write.
-- **One job at a time.** `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`. Model inference and reading the decision document happen outside the lock. The executor checks freshness after acquiring it.
+- **One job at a time.** `agent`, `sync`, `reconcile`, `estimate`, `daily`, `propose`, `reopen-match`, `recover`, `execute` and `forecast` take an exclusive lock on `<database>.lock`. Model inference and reading the decision document happen outside the lock. The executor checks freshness after acquiring it.
 - **Secrets stay out of diagnostics.** Omit URLs, tokens, session IDs, item IDs, response bodies and cell contents from errors. Keep bank IDs in local reports. If notification fails, the CLI prints the completed report and returns status 3.
 
 ## Dates

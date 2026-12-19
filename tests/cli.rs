@@ -515,10 +515,8 @@ fn deferred_and_changed_proposals_cannot_write() {
 #[test]
 #[cfg(unix)]
 fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
-    use std::os::unix::fs::symlink;
     let s = agent_sandbox();
     let dir = s.0.path();
-    symlink(env!("CARGO_BIN_EXE_finance"), dir.join("finance")).unwrap();
     let snapshot = s.json(&["propose"])["snapshot"]
         .as_str()
         .unwrap()
@@ -526,13 +524,8 @@ fn runner_submits_only_the_final_reply_and_stops_on_reviewer_failure() {
     fs::write(dir.join("notes"), "Review the combined deposit").unwrap();
     let runner = |flags: &[&str]| {
         let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-        let bash = if cfg!(target_os = "macos") && std::path::Path::new("/bin/bash").exists() {
-            "/bin/bash"
-        } else {
-            "bash"
-        };
-        Command::new(bash)
-            .arg("scripts/finance-agent")
+        Command::new(env!("CARGO_BIN_EXE_finance"))
+            .args(["agent", "--json"])
             .arg("--context")
             .arg(dir.join("notes"))
             .args(flags)
@@ -882,3 +875,35 @@ fn only_an_operator_can_reopen_a_current_conflict_for_a_fresh_match() {
 #[cfg(unix)]
 #[path = "cli/review.rs"]
 mod review;
+
+#[test]
+fn review_reads_only_the_saved_report_next_to_the_configured_database() {
+    let s = Sandbox::new();
+    let dir = s.0.path();
+    let report = dir.join("latest.json");
+    assert!(!s.run(&["review"]).status.success());
+    fs::write(&report, "private-invalid-data").unwrap();
+    let out = s.run(&["review"]);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private-invalid-data"));
+    let saved = json!({"date":"2026-03-16","summary":"Needs review","question":"Which month?",
+        "review":[{"reason":"agent_deferred"}],"applied":false,"changes":["private-row"]});
+    fs::write(&report, saved.to_string()).unwrap();
+    assert_eq!(s.json(&["review"]), saved);
+    let out = Command::new(env!("CARGO_BIN_EXE_finance"))
+        .args(["review", "--config"])
+        .arg(dir.join("finance.toml"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "2026-03-16\nNeeds review\nWhich month?\n"
+    );
+    assert!(!dir.join("book.db").exists());
+    assert!(!dir.join("book.db.lock").exists());
+}
+
+#[cfg(unix)]
+#[path = "cli/cash.rs"]
+mod cash;
