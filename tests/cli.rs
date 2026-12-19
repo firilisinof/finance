@@ -115,7 +115,7 @@ fn fake_sheet(s: &Sandbox) {
 set -eu
 cd "${0%/*}"
 case "$2" in
-    metadata) echo '{"sheets":[{"properties":{"title":"Março 2026","sheetId":2}}]}' ;;
+    metadata) echo '{"sheets":[{"properties":{"title":"March 2026","sheetId":2}}]}' ;;
     get) if test -e batch; then cat after; else cat before; fi ;;
     batch-request) cat >batch ;;
     *) exit 2 ;;
@@ -127,7 +127,7 @@ esac
         "https://docs.google.com/spreadsheets/d/example/edit",
     )
     .unwrap();
-    let mut table = json!({"values":[["Data","Descrição","Tipo","Situação","Valor","Moeda","BRL","EUR"],[null,null,null,null,"=B7","BRL"],[null,null,null,null,"=C7","EUR"],[null,null,null,null,null,null,"=A1","=A1"]]});
+    let mut table = json!({"values":[["Date","Description","Type","Status","Amount","Currency","BRL","EUR"],[null,null,null,null,"=B7","BRL"],[null,null,null,null,"=C7","EUR"],[null,null,null,null,null,null,"=A1","=A1"]]});
     fs::write(dir.join("before"), table.to_string()).unwrap();
     let serial = ("2026-03-15".parse::<chrono::NaiveDate>().unwrap()
         - "1899-12-30".parse::<chrono::NaiveDate>().unwrap())
@@ -135,8 +135,8 @@ esac
     table["values"][3] = json!([
         serial,
         "Lunch",
-        "Despesa",
-        "Confirmado",
+        "Expense",
+        "Confirmed",
         4.12,
         "EUR",
         "=A1",
@@ -239,7 +239,7 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
         &path,
         &fs::read_to_string(&path)
             .unwrap()
-            .replace("Março 2026", &name),
+            .replace("March 2026", &name),
     );
     let mut before: Value = serde_json::from_slice(&fs::read(dir.join("before")).unwrap()).unwrap();
     before["values"]
@@ -251,7 +251,7 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     fs::write(dir.join("example.json"), data.to_string()).unwrap();
     let config = dir.join("finance.toml");
     let full = format!(
-        "{}\n[budget.card_labels]\ncard='Fatura'\n",
+        "{}\n[budget.card_labels]\ncard='Card bill'\n",
         fs::read_to_string(&config).unwrap()
     );
     fs::write(config, full).unwrap();
@@ -299,15 +299,22 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     after["values"][3] = json!([
         serial,
         "Book",
-        "Despesa",
-        "Confirmado",
+        "Expense",
+        "Confirmed",
         3.15,
         "EUR",
         "=A1",
         "=A1"
     ]);
     after["values"][4] = json!([
-        serial, "Fatura", "Despesa", "Estimado", 70, "EUR", "=A1", "=A1"
+        serial,
+        "Card bill",
+        "Expense",
+        "Estimated",
+        70,
+        "EUR",
+        "=A1",
+        "=A1"
     ]);
     fs::write(dir.join("after"), after.to_string()).unwrap();
     let o = s.run(&["daily", "--apply", "--notify"]);
@@ -360,8 +367,8 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
             rows.push(json!([
                 serial,
                 "Cash",
-                "Receita",
-                "Confirmado",
+                "Income",
+                "Confirmed",
                 50,
                 "EUR",
                 "=A1",
@@ -370,8 +377,8 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
             rows.push(json!([
                 serial,
                 "Retired plan",
-                "Despesa",
-                "Estimado",
+                "Expense",
+                "Estimated",
                 60,
                 "EUR",
                 "=A1",
@@ -381,8 +388,8 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
             rows.push(json!([
                 serial,
                 "Market (CASH)",
-                "Despesa",
-                "Confirmado",
+                "Expense",
+                "Confirmed",
                 17,
                 "EUR",
                 "=A1",
@@ -426,7 +433,7 @@ fn agent_sandbox() -> Sandbox {
         &path,
         &fs::read_to_string(&path)
             .unwrap()
-            .replace("Março 2026", &finance::sheets::tab_title(today))
+            .replace("March 2026", &finance::sheets::tab_title(today))
             .replace("get) if",r#"get) case "$4" in *E11:F12) echo '{"values":[[0,"BRL"],[304.12,"EUR"]]}'; exit 0;; esac; if"#),
     );
     let data = json!({

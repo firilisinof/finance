@@ -4,9 +4,9 @@ use serde_json::json;
 #[test]
 fn selects_only_monthly_tabs_and_sorts_by_date() {
     let metadata = json!({"sheets":[
-        {"properties":{"title":"Março 2027","sheetId":12}},
-        {"properties":{"title":"Visão Geral","sheetId":0}},
-        {"properties":{"title":"Dezembro 2026","sheetId":25}}
+        {"properties":{"title":"March 2027","sheetId":12}},
+        {"properties":{"title":"Overview","sheetId":0}},
+        {"properties":{"title":"December 2026","sheetId":25}}
     ]});
     let months = tabs(&metadata).unwrap();
     assert_eq!(months.len(), 2);
@@ -18,13 +18,25 @@ fn selects_only_monthly_tabs_and_sorts_by_date() {
 }
 
 #[test]
+fn rejects_a_workbook_without_english_month_tabs() {
+    let source = json!({"sheets":[
+        {"properties":{"title":"Overview","sheetId":0}},
+        {"properties":{"title":"03 2027","sheetId":1}}
+    ]});
+    assert_eq!(
+        tabs(&source).unwrap_err().to_string(),
+        "no English monthly budget tabs"
+    );
+}
+
+#[test]
 fn tab_titles_round_trip() {
     let titles: Vec<_> = (1..=12)
         .map(|m| json!({"properties":{"title":tab_title(NaiveDate::from_ymd_opt(2026, m, 1).unwrap()),"sheetId":m}}))
         .collect();
     let parsed = tabs(&json!({ "sheets": titles })).unwrap();
     assert_eq!(parsed.len(), 12);
-    assert_eq!(parsed[&"2026-03-01".parse().unwrap()].title, "Março 2026");
+    assert_eq!(parsed[&"2026-03-01".parse().unwrap()].title, "March 2026");
 }
 
 fn date() -> NaiveDate {
@@ -33,7 +45,7 @@ fn date() -> NaiveDate {
 
 #[test]
 fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
-    let mut input = json!([46357, "Grocery", "Despesa", "Confirmado", 3.13, "EUR"]);
+    let mut input = json!([46357, "Grocery", "Expense", "Confirmed", 3.13, "EUR"]);
     let expense = decode(date(), &input, false).unwrap();
     assert_eq!(
         expense,
@@ -45,8 +57,8 @@ fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
             estimated: false
         }
     );
-    input[2] = json!("Receita");
-    input[3] = json!("Estimado");
+    input[2] = json!("Income");
+    input[3] = json!("Estimated");
     input[5] = json!("BRL");
     let income = decode(date(), &input, false).unwrap();
     assert!(income.estimated);
@@ -72,19 +84,26 @@ fn decodes_typed_expense_and_income_without_rounding_or_guessing() {
 fn grid() -> Value {
     json!([
         [
-            "Data",
-            "Descrição",
-            "Tipo",
-            "Situação",
-            "Valor",
-            "Moeda",
+            "Date",
+            "Description",
+            "Type",
+            "Status",
+            "Amount",
+            "Currency",
             "BRL",
             "EUR"
         ],
         [null, "carry A", null, null, "=A1", "BRL"],
         [null, "carry B", null, null, "=B1", "EUR"],
         [
-            46357, "Food", "Despesa", "Estimado", "=5-1.10", "EUR", "=A1", "=A1"
+            46357,
+            "Food",
+            "Expense",
+            "Estimated",
+            "=5-1.10",
+            "EUR",
+            "=A1",
+            "=A1"
         ],
         ["", "", "", "", "", "", "=A1", "=A1"]
     ])
@@ -94,12 +113,48 @@ fn sample(values: Value) -> Result<Month> {
         "synthetic".into(),
         Tab {
             id: 25,
-            title: "Dezembro 2026".into(),
+            title: "December 2026".into(),
         },
         date(),
         values,
-        Some(&json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]])),
+        Some(&json!([[
+            46357,
+            "Food",
+            "Expense",
+            "Estimated",
+            3.9,
+            "EUR"
+        ]])),
     )
+}
+
+#[test]
+fn ledger_labels_round_trip_without_changing_proper_names() -> Result<()> {
+    for (amount, kind) in [(-175, "Expense"), (175, "Income")] {
+        for (estimated, status) in [(true, "Estimated"), (false, "Confirmed")] {
+            let item = Row {
+                date: date(),
+                description: "Café Central".into(),
+                amount,
+                currency: "EUR".into(),
+                estimated,
+            };
+            let encoded = cells(&item, None)?;
+            let raw = Value::Array(
+                encoded
+                    .iter()
+                    .map(|value| {
+                        let v = json!(value);
+                        v.as_object().unwrap().values().next().unwrap().clone()
+                    })
+                    .collect(),
+            );
+            assert_eq!(raw[2], kind);
+            assert_eq!(raw[3], status);
+            assert_eq!(decode(date(), &raw, false)?, item);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -176,9 +231,9 @@ fn narrow_writes_make_text_literal_and_preserve_existing_expressions() {
 fn recovery_fingerprint_preserves_the_type_of_zero_amounts() -> Result<()> {
     let mut raw = grid();
     raw[3][4] = json!(0);
-    raw[3][2] = json!("Despesa");
+    raw[3][2] = json!("Expense");
     let before = sample(raw.clone())?;
-    raw[3][2] = json!("Receita");
+    raw[3][2] = json!("Income");
     let changed = sample(raw)?;
     assert_eq!(before.rows, changed.rows);
     assert_ne!(before.fingerprint()?, changed.fingerprint()?);
@@ -197,7 +252,7 @@ fn planned_mappings_protect_formulas_amounts_and_confirmations() {
     assert_eq!(mapped_changes(&numeric, &rows, &[0]).unwrap().len(), 1);
     rows[0].amount -= 1;
     assert!(mapped_changes(&numeric, &rows, &[0]).is_err());
-    source[3][3] = json!("Confirmado");
+    source[3][3] = json!("Confirmed");
     assert!(mapped_changes(&sample(source).unwrap(), &rows, &[0]).is_err());
     let sorted = vec![extra(), numeric.rows[0].clone()];
     assert!(mapped_changes(&numeric, &sorted, &[1, 1]).is_err());
@@ -215,7 +270,7 @@ fn does_not_overwrite_manual_confirmations_or_rename_estimates() {
     assert_eq!(changes(&m, &rows).unwrap().len(), 1);
     rows[0].description = "Different".into();
     assert!(changes(&m, &rows).is_err());
-    source[3][3] = json!("Confirmado");
+    source[3][3] = json!("Confirmed");
     assert!(changes(&sample(source).unwrap(), &rows).is_err());
 }
 
@@ -279,12 +334,12 @@ metadata)
     echo metadata >> calls
     id=25
     if [ -f replaced ]; then id=26; fi
-    printf '{"sheets":[{"properties":{"title":"Dezembro 2026","sheetId":%s}}]}\n' "$id" ;;
+    printf '{"sheets":[{"properties":{"title":"December 2026","sheetId":%s}}]}\n' "$id" ;;
 get)
     if [ -f fail ]; then echo 'private detail' >&2; exit 1; fi
     case "$4" in
-    "'Dezembro 2026'!A10:H") cat grid ;;
-    "'Dezembro 2026'!A13:F") cat values ;;
+    "'December 2026'!A10:H") cat grid ;;
+    "'December 2026'!A13:F") cat values ;;
     *) exit 3 ;;
     esac ;;
 batch-request)
@@ -307,7 +362,7 @@ esac"#,
         fake.write("grid", grid());
         fake.write(
             "values",
-            json!([[46357, "Food", "Despesa", "Estimado", 3.9, "EUR"]]),
+            json!([[46357, "Food", "Expense", "Estimated", 3.9, "EUR"]]),
         );
         fake
     }
@@ -367,7 +422,7 @@ fn rechecks_before_apply_skips_retries_and_verifies_batch() {
 
     raw[3][1] = json!("Food");
     fake.write("grid", raw.clone());
-    raw[3][3] = json!("Confirmado");
+    raw[3][3] = json!("Confirmed");
     raw[3][4] = json!(4.25);
     fake.write("after", raw);
     book.apply(&original, &after).unwrap();
@@ -439,8 +494,8 @@ fn catches_lost_formula_or_helper_despite_matching_amounts() {
         updated[4] = json!([
             46357,
             "=HYPERLINK(1)",
-            "Despesa",
-            "Confirmado",
+            "Expense",
+            "Confirmed",
             9.02,
             "BRL",
             "=A1",
@@ -470,9 +525,9 @@ fn rejects_mutated_source_snapshot_without_panicking() {
 #[test]
 fn moves_workday_estimates_only_with_fixed_date_arguments() {
     for formula in [
-        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;5))*0,975",
-        r"=ARRAY_CONSTRAIN(ARRAYFORMULA(NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;7);{46358\46362})*0,975); 1; 1)",
-        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;7);DATE(2026;12;2))*0,975",
+        "=NETWORKDAYS(DATE(2026,12,1),DATE(2026,12,5))*0.975",
+        r"=ARRAY_CONSTRAIN(ARRAYFORMULA(NETWORKDAYS(DATE(2026,12,1),DATE(2026,12,7),{46358,46362})*0.975), 1, 1)",
+        "=NETWORKDAYS(DATE(2026,12,1),DATE(2026,12,7),DATE(2026,12,2))*0.975",
     ] {
         let mut raw = grid();
         raw[3][4] = json!(formula);
@@ -487,8 +542,8 @@ fn moves_workday_estimates_only_with_fixed_date_arguments() {
         );
     }
     for formula in [
-        "=NETWORKDAYS(A13;DATE(2026;12;31))*2",
-        "=NETWORKDAYS(DATE(2026;12;1);DATE(2026;12;5);F1:F2)",
+        "=NETWORKDAYS(A13,DATE(2026,12,31))*2",
+        "=NETWORKDAYS(DATE(2026,12,1),DATE(2026,12,5),F1:F2)",
         "=DATE1+3",
         "=TODAY()",
     ] {
@@ -506,12 +561,12 @@ fn accepts_only_tiny_decimal_noise_from_evaluated_formulas() {
         (3.9001, false),
         (3.895, false),
     ] {
-        let calc = json!([[46357, "Food", "Despesa", "Estimado", number, "EUR"]]);
+        let calc = json!([[46357, "Food", "Expense", "Estimated", number, "EUR"]]);
         let result = parse(
             "synthetic".into(),
             Tab {
                 id: 25,
-                title: "Dezembro 2026".into(),
+                title: "December 2026".into(),
             },
             date(),
             grid(),
