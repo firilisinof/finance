@@ -26,7 +26,17 @@ pub struct Horizon {
 #[derive(Debug, Serialize)]
 pub struct MonthOutlook {
     pub until: NaiveDate,
-    pub balances: Vec<budget::MonthFigures>,
+    pub balances: Vec<MonthFigures>,
+}
+
+/// One currency in minor units. Expenses include overdue estimates and are positive.
+#[derive(Debug, Serialize)]
+pub struct MonthFigures {
+    pub currency: String,
+    pub current: i64,
+    pub spendable: i64,
+    pub expected_income: i64,
+    pub expected_expenses: i64,
 }
 
 /// Result of [`daily`]. `summary` is the plain-text summary for the CLI and JSON output.
@@ -42,7 +52,7 @@ pub struct Daily {
     pub applied: bool,
     /// Empty while any item needs review.
     pub forecasts: Vec<Horizon>,
-    /// The rest of the current month. Absent while any item needs review.
+    /// The rest of the current month. Null for historical or blocked runs.
     pub month: Option<MonthOutlook>,
     #[serde(skip)]
     notes: Vec<Note>,
@@ -401,18 +411,28 @@ impl<'a> Window<'a> {
                     .map(|r| r.date)
                     .min()
             });
+            let forecast =
+                |until| budget::forecast(&snapshot, &planned, &conf.budget, today, until);
             for (label, until) in horizons(today, end, stipend) {
-                let balances = budget::forecast(&snapshot, &planned, &conf.budget, today, until)?;
                 report.forecasts.push(Horizon {
                     label,
                     until,
-                    balances,
+                    balances: forecast(until)?,
                 });
             }
             let until = last_day(today.with_day(1).context("invalid date")?)?.min(end);
             report.month = Some(MonthOutlook {
                 until,
-                balances: budget::month_figures(&snapshot, &planned, &conf.budget, today, until)?,
+                balances: forecast(until)?
+                    .into_iter()
+                    .map(|o| MonthFigures {
+                        currency: o.currency,
+                        current: o.current,
+                        spendable: o.remaining,
+                        expected_income: o.expected_income,
+                        expected_expenses: o.expected_expenses,
+                    })
+                    .collect(),
             });
             let expected: BTreeSet<_> = snapshot
                 .accounts
@@ -526,6 +546,8 @@ mod tests {
             low_date: date("2026-03-02"),
             remaining,
             closing: current,
+            expected_income: 0,
+            expected_expenses: 0,
         }
     }
 

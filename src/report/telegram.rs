@@ -147,6 +147,8 @@ mod tests {
             lowest: remaining,
             low_date: until,
             closing: current,
+            expected_income: 0,
+            expected_expenses: 0,
         };
         Daily {
             date,
@@ -273,6 +275,8 @@ Before stipend · 4 Apr 2026
                 lowest: -205,
                 low_date: daily.date,
                 closing: 35000,
+                expected_income: 0,
+                expected_expenses: 0,
             }],
         });
         daily.notes.push(Note::Financed {

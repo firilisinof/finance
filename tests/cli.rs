@@ -44,6 +44,14 @@ impl Sandbox {
         Self(dir)
     }
     fn run(&self, args: &[&str]) -> Output {
+        self.invoke(args, true)
+    }
+    fn plain(&self, args: &[&str]) -> String {
+        let o = self.invoke(args, false);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+    fn invoke(&self, args: &[&str], json: bool) -> Output {
         let _spawning = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         Command::new(env!("CARGO_BIN_EXE_finance"))
             .env_clear()
@@ -55,7 +63,7 @@ impl Sandbox {
                 self.0.path().join("finance.toml").to_str().unwrap(),
             ])
             .args(args)
-            .arg("--json")
+            .args(json.then_some("--json"))
             .output()
             .unwrap()
     }
@@ -251,13 +259,20 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
     fs::write(dir.join("example.json"), data.to_string()).unwrap();
     let config = dir.join("finance.toml");
     let full = format!(
-        "{}\n[budget.card_labels]\ncard='Card bill'\n",
+        "planning_end='{now}'\n{}\n[budget.card_labels]\ncard='Card bill'\n",
         fs::read_to_string(&config).unwrap()
     );
     fs::write(config, full).unwrap();
     s.json(&["sync"]);
     let report = s.json(&["daily"]);
     assert_eq!(report["forecasts"][0]["balances"][0]["remaining"], 23000);
+    assert_eq!(
+        report["month"],
+        json!({"until":now,"balances":[{"currency":"EUR","current":30000,
+            "spendable":23000,"expected_income":0,"expected_expenses":7000}]})
+    );
+    let text = s.plain(&["daily"]);
+    assert!(text.contains("forecasts=") && !text.contains("month="));
     assert_eq!(report["provisional"], 1);
     assert!(
         report["summary"]
@@ -271,10 +286,10 @@ fn daily_uses_the_same_ledger_as_forecast_and_leaves_preview_unchanged() {
             .unwrap()
             .contains("N26 expected balance")
     );
-    assert_eq!(
-        s.json(&["forecast", "--until", &now.to_string()])[0]["remaining"],
-        23000
-    );
+    let forecast = s.json(&["forecast", "--until", &now.to_string()]);
+    assert_eq!(forecast, report["forecasts"][0]["balances"]);
+    assert!(forecast[0].get("expected_expenses").is_none());
+    assert!(forecast[0].get("expected_income").is_none());
     assert!(!dir.join("batch").exists());
 
     // a failed delivery still prints the completed report, with a distinct status
@@ -477,7 +492,11 @@ fn agent_must_decide_before_any_write_and_replay_is_safe() {
     assert!(!s.run(&args).status.success());
     decision["months"][0]["decisions"] = json!([{"action":"post","entry":0}]);
     fs::write(&path, decision.to_string()).unwrap();
-    assert_eq!(s.json(&args[..3])["added"], 1);
+    let preview = s.json(&args[..3]);
+    assert_eq!(preview["added"], 1);
+    assert_eq!(preview["month"]["balances"][0]["current"], 30000);
+    let text = s.plain(&args[..3]);
+    assert!(text.contains("changes=") && !text.contains("month="));
     assert!(!dir.join("batch").exists());
     assert_eq!(s.json(&args)["applied"], true);
     assert!(dir.join("batch").exists());
@@ -508,6 +527,8 @@ fn deferred_and_changed_proposals_cannot_write() {
     assert_eq!(pending["applied"], false);
     assert_eq!(pending["question"], "Which payment is this?");
     assert_eq!(pending.get("month"), Some(&Value::Null));
+    let text = s.plain(&args);
+    assert!(text.contains("Which payment is this?") && !text.contains("month="));
     fs::write(&path,json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[{"action":"post","entry":0}]}]}).to_string()).unwrap();
     let before = dir.join("before");
     fs::write(
@@ -900,14 +921,8 @@ fn review_reads_only_the_saved_report_next_to_the_configured_database() {
         "review":[{"reason":"agent_deferred"}],"applied":false,"changes":["private-row"]});
     fs::write(&report, saved.to_string()).unwrap();
     assert_eq!(s.json(&["review"]), saved);
-    let out = Command::new(env!("CARGO_BIN_EXE_finance"))
-        .args(["review", "--config"])
-        .arg(dir.join("finance.toml"))
-        .output()
-        .unwrap();
-    assert!(out.status.success());
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
+        s.plain(&["review"]),
         "2026-03-16\nNeeds review\nWhich month?\n"
     );
     assert!(!dir.join("book.db").exists());

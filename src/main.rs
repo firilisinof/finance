@@ -463,17 +463,25 @@ fn run(cli: &Cli) -> Result<Outcome> {
     }
 }
 
-fn display(value: &Value) {
+fn display(command: &Action, value: &Value) {
+    if matches!(command, Action::Review | Action::Agent { .. }) {
+        return runner::display(value);
+    }
+    let daily_report = matches!(
+        command,
+        Action::Daily { .. } | Action::Execute { cash: false, .. }
+    );
     match value {
         Value::Array(values) => {
             for row in values {
-                display(row)
+                display(command, row)
             }
         }
         Value::Object(pairs) => println!(
             "{}",
             pairs
                 .iter()
+                .filter(|(key, _)| !daily_report || *key != "month")
                 .map(|(k, v)| format!(
                     "{k}={}",
                     v.as_str().map_or_else(|| v.to_string(), str::to_owned)
@@ -499,10 +507,8 @@ fn main() -> ExitCode {
         Ok(outcome) => {
             if cli.json {
                 println!("{}", outcome.value);
-            } else if matches!(cli.command, Action::Review | Action::Agent { .. }) {
-                runner::display(&outcome.value);
             } else {
-                display(&outcome.value);
+                display(&cli.command, &outcome.value);
             }
             match outcome.undelivered {
                 None => ExitCode::SUCCESS,

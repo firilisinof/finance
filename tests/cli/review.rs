@@ -689,6 +689,7 @@ fn a_historical_review_writes_only_the_chosen_month_and_checks_later_balances() 
     let result = l.0.json(&execute);
     assert_eq!(result["applied"], true);
     assert_eq!(result["forecasts"], json!([]));
+    assert_eq!(result.get("month"), Some(&Value::Null));
     let batch: Value = serde_json::from_slice(&fs::read(l.file("batch")).unwrap()).unwrap();
     assert_eq!(batch[0]["updateCells"]["start"]["sheetId"], 3);
     assert_eq!(packet()["months"][0]["entries"], json!([]));
