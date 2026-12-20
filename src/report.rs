@@ -546,7 +546,7 @@ mod tests {
             lowest: remaining,
             low_date: date("2026-03-02"),
             remaining,
-            closing: current,
+            closing: 20000,
             expected_income: 0,
             expected_expenses: 0,
         }
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(
             text,
             "Finance 2026-03-01\nPreview • 3 new, 1 updated\nNow  EUR 123.45\n\
-             Budget end (2026-03-31)  room EUR -0.50, end EUR 123.45\nN26 expected balance may include pending activity.\n\
+             Budget end (2026-03-31)  room EUR -0.50, end EUR 200.00\nN26 expected balance may include pending activity.\n\
              Review transactions without a bank reference (2)."
         );
         report.provisional = 0;

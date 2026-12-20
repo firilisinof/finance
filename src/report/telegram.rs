@@ -149,7 +149,7 @@ mod tests {
             remaining,
             lowest: remaining,
             low_date: until,
-            closing: current,
+            closing: current + 1000,
             expected_income: 0,
             expected_expenses: 0,
         };
@@ -186,7 +186,7 @@ R$3,400\.01  ·  €201\.00
 *Spending room*
 Before stipend · 4 Apr 2026
 Room  *−R$12\.34*  ·  €50\.10
-End  R$3,400\.01  ·  €201\.00
+End  R$3,410\.01  ·  €211\.00
 
 *Notes*
 • Example Bank may include pending activity\."
