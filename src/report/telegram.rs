@@ -94,7 +94,10 @@ impl Daily {
                     forecast.label,
                     forecast.until.format("%-d %b %Y")
                 ));
+                message.text("Room  ");
                 balances(message, &forecast.balances, |b| b.remaining);
+                message.text("\nEnd  ");
+                balances(message, &forecast.balances, |b| b.closing);
             }
         }
         if !self.notes.is_empty() {
@@ -146,7 +149,7 @@ mod tests {
             remaining,
             lowest: remaining,
             low_date: until,
-            closing: current,
+            closing: current + 1000,
             expected_income: 0,
             expected_expenses: 0,
         };
@@ -182,7 +185,8 @@ R$3,400\.01  ·  €201\.00
 
 *Spending room*
 Before stipend · 4 Apr 2026
-*−R$12\.34*  ·  €50\.10
+Room  *−R$12\.34*  ·  €50\.10
+End  R$3,410\.01  ·  €211\.00
 
 *Notes*
 • Example Bank may include pending activity\."
@@ -287,10 +291,9 @@ Before stipend · 4 Apr 2026
         let message = daily.telegram();
         let text = message.as_str();
         assert_eq!(text.matches("Current balance").count(), 1);
-        assert!(text.contains("Budget end · 31 Jul 2026\n*−€2\\.05*"));
+        assert!(text.contains("Budget end · 31 Jul 2026\nRoom  *−€2\\.05*\nEnd  €350\\.00"));
         assert!(text.contains(r"R$1,200\.45 financed"));
         assert!(text.contains("installments and fees"));
-        assert!(!text.contains("350"));
     }
 
     #[test]

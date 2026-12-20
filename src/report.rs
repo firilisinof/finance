@@ -197,10 +197,11 @@ fn summary(report: &Daily) -> String {
         }
         for h in &report.forecasts {
             lines.push(format!(
-                "{} ({})  {}",
+                "{} ({})  room {}, end {}",
                 h.label,
                 h.until,
-                join(&h.balances, |f| f.remaining)
+                join(&h.balances, |f| f.remaining),
+                join(&h.balances, |f| f.closing)
             ));
         }
         lines.extend(report.notes.iter().map(Note::plain));
@@ -545,7 +546,7 @@ mod tests {
             lowest: remaining,
             low_date: date("2026-03-02"),
             remaining,
-            closing: current,
+            closing: 20000,
             expected_income: 0,
             expected_expenses: 0,
         }
@@ -574,7 +575,7 @@ mod tests {
         assert_eq!(
             text,
             "Finance 2026-03-01\nPreview • 3 new, 1 updated\nNow  EUR 123.45\n\
-             Budget end (2026-03-31)  EUR -0.50\nN26 expected balance may include pending activity.\n\
+             Budget end (2026-03-31)  room EUR -0.50, end EUR 200.00\nN26 expected balance may include pending activity.\n\
              Review transactions without a bank reference (2)."
         );
         report.provisional = 0;
