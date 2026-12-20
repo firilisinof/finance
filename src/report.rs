@@ -22,6 +22,13 @@ pub struct Horizon {
     pub balances: Vec<Outlook>,
 }
 
+/// Figures from today through the end of the current month or the budget end.
+#[derive(Debug, Serialize)]
+pub struct MonthOutlook {
+    pub until: NaiveDate,
+    pub balances: Vec<budget::MonthFigures>,
+}
+
 /// Result of [`daily`]. `summary` is the plain-text summary for the CLI and JSON output.
 #[derive(Debug, Serialize)]
 pub struct Daily {
@@ -35,6 +42,8 @@ pub struct Daily {
     pub applied: bool,
     /// Empty while any item needs review.
     pub forecasts: Vec<Horizon>,
+    /// The rest of the current month. Absent while any item needs review.
+    pub month: Option<MonthOutlook>,
     #[serde(skip)]
     notes: Vec<Note>,
 }
@@ -376,6 +385,7 @@ impl<'a> Window<'a> {
             updated: months.iter().map(|(_, plan)| plan.updated).sum(),
             applied: false,
             forecasts: vec![],
+            month: None,
             notes: vec![],
         };
         if report.review.is_empty() && !historical {
@@ -399,6 +409,11 @@ impl<'a> Window<'a> {
                     balances,
                 });
             }
+            let until = last_day(today.with_day(1).context("invalid date")?)?.min(end);
+            report.month = Some(MonthOutlook {
+                until,
+                balances: budget::month_figures(&snapshot, &planned, &conf.budget, today, until)?,
+            });
             let expected: BTreeSet<_> = snapshot
                 .accounts
                 .iter()
@@ -525,6 +540,7 @@ mod tests {
             added: 3,
             updated: 1,
             applied: false,
+            month: None,
             notes: vec![Note::Expected("N26".into())],
             forecasts: vec![Horizon {
                 label: "Budget end",

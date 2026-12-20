@@ -161,6 +161,7 @@ mod tests {
                 until,
                 balances: vec![balance("BRL", 340001, -1234), balance("EUR", 20100, 5010)],
             }],
+            month: None,
             notes: vec![Note::Expected("Example Bank".into())],
         }
     }

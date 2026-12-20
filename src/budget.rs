@@ -196,6 +196,57 @@ pub fn forecast(
         .collect()
 }
 
+/// Figures for the rest of one month in one currency, in minor units.
+#[derive(Debug, Serialize)]
+pub struct MonthFigures {
+    pub currency: String,
+    /// Bank balances plus cash today.
+    pub current: i64,
+    /// Lowest projected balance through the month end, minus the reserve.
+    pub spendable: i64,
+    /// Estimated income dated from today through the month end.
+    pub expected_income: i64,
+    /// Estimated expenses dated from today through the month end, plus overdue
+    /// ones, as a positive amount.
+    pub expected_expenses: i64,
+}
+
+/// Current balance, spending room and the estimates still due through `until`,
+/// counted as [`forecast`] counts them.
+pub fn month_figures(
+    s: &Snapshot,
+    rows: &[Row],
+    b: &Budget,
+    today: NaiveDate,
+    until: NaiveDate,
+) -> Result<Vec<MonthFigures>> {
+    forecast(s, rows, b, today, until)?
+        .into_iter()
+        .map(|o| {
+            let (mut income, mut expenses) = (0, 0);
+            for r in rows.iter().filter(|r| {
+                r.estimated
+                    && r.currency == o.currency
+                    && ((today..=until).contains(&r.date) || (r.date < today && r.amount < 0))
+            }) {
+                if r.amount > 0 {
+                    income = sum(income, r.amount)?;
+                } else {
+                    let spent = r.amount.checked_neg().context("minor unit overflow")?;
+                    expenses = sum(expenses, spent)?;
+                }
+            }
+            Ok(MonthFigures {
+                currency: o.currency,
+                current: o.current,
+                spendable: o.remaining,
+                expected_income: income,
+                expected_expenses: expenses,
+            })
+        })
+        .collect()
+}
+
 fn label<'a>(b: &'a Budget, e: &'a Entry) -> &'a str {
     b.aliases
         .get(&e.description)
@@ -1107,5 +1158,50 @@ fn overdue_unpaid_expense_must_not_inflate_spending_room() -> Result<()> {
         later,
     )?;
     assert_eq!(result[0].remaining, 6400);
+    Ok(())
+}
+
+#[test]
+fn month_figures_count_only_estimates_still_due_this_month() -> Result<()> {
+    let mut b = Budget::default();
+    b.cash.insert("EUR".into(), 10_000);
+    b.cash.insert("BRL".into(), 50_000);
+    b.reserve.insert("EUR".into(), 1_000);
+    let today: NaiveDate = "2026-03-14".parse()?;
+    let estimate = |date: &str, amount: i64, currency: &str| Row {
+        date: date.parse().unwrap(),
+        amount,
+        description: "Planned".into(),
+        currency: currency.into(),
+        estimated: true,
+    };
+    let rows = [
+        estimate("2026-03-20", 30_000, "EUR"),
+        estimate("2026-03-25", -36_000, "EUR"),
+        estimate("2026-03-10", -2_000, "EUR"),
+        estimate("2026-03-10", 7_777, "EUR"),
+        estimate("2026-04-02", -5_000, "EUR"),
+        estimate("2026-03-31", -10_000, "BRL"),
+        Row {
+            estimated: false,
+            ..estimate("2026-03-15", -4_444, "EUR")
+        },
+    ];
+    let until: NaiveDate = "2026-03-31".parse()?;
+    let figures = month_figures(&Snapshot::default(), &rows, &b, today, until)?;
+    let brl = &figures[0];
+    assert_eq!(
+        (brl.currency.as_str(), brl.current, brl.spendable),
+        ("BRL", 50_000, 40_000)
+    );
+    assert_eq!((brl.expected_income, brl.expected_expenses), (0, 10_000));
+    let eur = &figures[1];
+    assert_eq!((eur.currency.as_str(), eur.current), ("EUR", 10_000));
+    // 10000 - 2000 overdue + 30000 - 36000 leaves a low of 2000, then the reserve
+    assert_eq!(eur.spendable, 1_000);
+    assert_eq!(
+        (eur.expected_income, eur.expected_expenses),
+        (30_000, 38_000)
+    );
     Ok(())
 }
