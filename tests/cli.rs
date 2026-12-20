@@ -414,6 +414,7 @@ fn daily_and_forecast_read_prior_cash_without_reconciling_closed_months() {
     let daily = s.json(&["daily"]);
     assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), "metadata\n");
     assert_eq!(daily["forecasts"][0]["balances"][0]["current"], 13300);
+    assert_eq!(daily["month"]["balances"][0]["current"], 13300);
     assert_eq!(daily["applied"], false);
     assert_eq!(
         s.json(&["forecast", "--until", &today.to_string()])[0]["remaining"],
@@ -506,6 +507,7 @@ fn deferred_and_changed_proposals_cannot_write() {
     let pending = s.json(&args);
     assert_eq!(pending["applied"], false);
     assert_eq!(pending["question"], "Which payment is this?");
+    assert_eq!(pending.get("month"), Some(&Value::Null));
     fs::write(&path,json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[{"action":"post","entry":0}]}]}).to_string()).unwrap();
     let before = dir.join("before");
     fs::write(
@@ -732,6 +734,7 @@ fn saved_matches_keep_manual_names_and_report_conflicts_without_writes() {
         for report in [s.json(&["daily"]), approve(&packet, json!([]))] {
             assert_eq!(report["review"][0]["reason"], "saved_row_conflict");
             assert_eq!(report["forecasts"], json!([]));
+            assert_eq!(report.get("month"), Some(&Value::Null));
             assert_eq!(report["applied"], false);
             assert_eq!(report["added"], 0);
         }

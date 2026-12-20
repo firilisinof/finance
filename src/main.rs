@@ -422,7 +422,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
                     let summary = "Finance needs clarification. Check the private review. No changes were made.";
                     let mut outcome = Outcome::of(
                         json!({"date":today,"applied":false,"summary":summary,
-                        "question":question,"review":[{"reason":"agent_deferred"}],"added":0,"updated":0,"forecasts":[]}),
+                        "question":question,"review":[{"reason":"agent_deferred"}],"added":0,"updated":0,"forecasts":[],"month":null}),
                     )?;
                     if let Some(path) = telegram {
                         outcome.undelivered = notify::send(path, summary).err();
