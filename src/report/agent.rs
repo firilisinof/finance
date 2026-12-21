@@ -112,6 +112,16 @@ impl Window<'_> {
     }
 }
 
+fn check_tolerance(tolerance: &Difference, difference: &Difference) -> Result<()> {
+    ensure!(
+        tolerance
+            .iter()
+            .all(|(c, t)| difference.contains_key(c) && *t >= 0),
+        "budget tolerance must use EUR or BRL and a nonnegative amount"
+    );
+    Ok(())
+}
+
 fn describe_conflicts(
     window: &Window<'_>,
     evidence: &budget::Evidence<'_>,
@@ -307,6 +317,7 @@ pub fn propose(
         }
     }
     let difference = window.difference(&opening)?;
+    check_tolerance(&conf.budget.tolerance, &difference)?;
     Ok(json!({
         "version": 1,
         "date": today,
@@ -497,6 +508,7 @@ pub fn execute(
         changes.push(json!({"month":start,"rows":rows,"confirmed_net":{"EUR":eur,"BRL":brl}}));
         plans.push(plan);
     }
+    check_tolerance(&conf.budget.tolerance, &difference)?;
     if plans.iter().all(|plan| plan.review.is_empty()) {
         let expected = conf
             .budget
@@ -508,12 +520,6 @@ pub fn execute(
         ensure!(
             expected.keys().all(|c| difference.contains_key(c)),
             "unknown expected currency"
-        );
-        ensure!(
-            tolerance
-                .iter()
-                .all(|(c, t)| difference.contains_key(c) && *t >= 0),
-            "budget tolerance must use EUR or BRL and a nonnegative amount"
         );
         for (currency, amount) in &difference {
             let gap = amount

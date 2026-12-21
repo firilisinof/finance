@@ -723,11 +723,12 @@ fn a_configured_tolerance_accepts_a_small_balance_gap_only() {
     approve(&packet);
     assert!(!s.run(&args).status.success());
     assert!(!dir.join("batch").exists());
-    for invalid in ["EUR = -6", "USD = 6"] {
+    // the valid eur entry isolates the unknown currency
+    for invalid in ["EUR = -6", "EUR = 6\nUSD = 6"] {
         fs::write(&config, format!("{prior}\n[budget.tolerance]\n{invalid}\n")).unwrap();
-        approve(&s.json(&["propose"]));
-        assert!(!s.run(&args).status.success());
-        assert!(!dir.join("batch").exists());
+        let out = s.run(&["propose"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("budget tolerance"));
     }
     fs::write(&config, format!("{prior}\n[budget.tolerance]\nEUR = 6\n")).unwrap();
     let packet = s.json(&["propose"]);
