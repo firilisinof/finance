@@ -49,7 +49,9 @@ difference_before is the confirmed sheet balance minus bank balances and cash
 in each currency. Add the signed amounts of new posts and confirmations through
 today, including configured_additions and pay_bill debits unless the selected
 row is already confirmed. Matches, transfers and estimated bills
-have zero effect. The result must equal accepted_difference (zero for omitted
-currencies). Defer any unexplained difference. Never create an adjustment.
+have zero effect. The result must be within tolerance of accepted_difference,
+in either direction (zero for omitted currencies in both). A gap within tolerance
+needs no explanation or adjustment. Defer any larger unexplained difference.
+Never create an adjustment.
 No invented amounts, arbitrary edits or omitted entries. Do not book individual
 card purchases. A previous match must never be posted again.

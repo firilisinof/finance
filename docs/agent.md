@@ -121,14 +121,22 @@ Use `pay_bill` only when the evidence identifies the payment. Select the unique 
 
 Skip `paid` and `financed` statements. Keep open bills estimated. A confirmed card label without a verified payment blocks the forecast. Generic actions cannot use labels reserved for cards, cash, reviewed receipts or financing. Leave partial payments to the [financing rule](../README.md#reviewed-transactions) or defer.
 
-Finance expects the differences to reach zero. Only the operator can acknowledge an explained residual in the private budget config. For example, the following entry accepts exactly three cents below the bank and cash total on one day. It leaves the ledger alone and expires the next day.
+Finance expects the differences to reach zero, apart from any configured tolerance. Only the operator can acknowledge an explained residual in the private budget config. For example, the following entry accepts exactly three cents below the bank and cash total on one day. It leaves the ledger alone and expires the next day.
 
 ```toml
 [budget.accepted_difference]
 "2028-04-15" = { EUR = -3 }
 ```
 
-Finance exposes today's allowance as `accepted_difference`. It includes rule-backed receipts in `configured_additions`. Defer any unexplained gap. The agent cannot override the check in its reply.
+To let small rounding gaps pass every day, set a tolerance in minor units per currency. The following entry accepts any remaining gap of up to one euro or one real in either direction. A larger gap still stops the run, and Finance never writes an adjustment for a gap within tolerance.
+
+```toml
+[budget.tolerance]
+EUR = 100
+BRL = 100
+```
+
+The tolerance applies around `accepted_difference`. Omitted currencies must match exactly. Finance exposes the tolerance as `tolerance` and today's allowance as `accepted_difference`. It includes rule-backed receipts in `configured_additions`. Defer any unexplained gap beyond the tolerance. The agent cannot override the check in its reply.
 
 Each entry needs exactly one decision. A target row can be used once. For an own-account transfer over a month boundary, use `{"action":"adjacent_transfer","entry":0}` with the local entry index. Review the other account, date, amount and description. When both months are in the proposal, approve each local side. Finance records one link for the pair. For other cross-month matches, manual splits or insufficient evidence, use a single deferral.
 

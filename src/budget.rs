@@ -15,6 +15,9 @@ pub use reviewed::Reviewed;
 pub struct Budget {
     /// Exact sheet-minus-bank discrepancies acknowledged by the operator for one day.
     pub accepted_difference: BTreeMap<NaiveDate, BTreeMap<String, i64>>,
+    /// Largest sheet-minus-bank gap in either direction, in minor units per
+    /// currency, that still counts as reconciled. Omitted currencies must match exactly.
+    pub tolerance: BTreeMap<String, i64>,
     pub cash: BTreeMap<String, i64>,
     pub sheet_cash: Option<SheetCash>,
     pub reserve: BTreeMap<String, i64>,
