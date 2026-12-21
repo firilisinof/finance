@@ -700,6 +700,45 @@ fn the_agent_must_account_for_a_balance_gap_before_writing() {
     assert_eq!(applied["applied"], true);
 }
 
+#[test]
+#[cfg(unix)]
+fn a_configured_tolerance_accepts_a_small_balance_gap_only() {
+    let s = agent_sandbox();
+    let dir = s.0.path();
+    let script = dir.join("fake-gog");
+    let text = fs::read_to_string(&script).unwrap();
+    write_script(&script, &text.replace("304.12", "304.18"));
+    let path = dir.join("decision.json");
+    let args = ["execute", "--decisions", path.to_str().unwrap(), "--apply"];
+    let config = dir.join("finance.toml");
+    let prior = fs::read_to_string(&config).unwrap();
+    let approve = |packet: &Value| {
+        let choice = json!({"snapshot":packet["snapshot"],"action":"approve","months":[{"month":packet["months"][0]["month"],"decisions":[{"action":"post","entry":0}]}]});
+        fs::write(&path, choice.to_string()).unwrap();
+    };
+    // the gap after posting is 6 cents, one more than the tolerance
+    fs::write(&config, format!("{prior}\n[budget.tolerance]\nEUR = 5\n")).unwrap();
+    let packet = s.json(&["propose"]);
+    assert_eq!(packet["tolerance"]["EUR"], 5);
+    approve(&packet);
+    assert!(!s.run(&args).status.success());
+    assert!(!dir.join("batch").exists());
+    // the valid eur entry isolates the unknown currency
+    for invalid in ["EUR = -6", "EUR = 6\nUSD = 6"] {
+        fs::write(&config, format!("{prior}\n[budget.tolerance]\n{invalid}\n")).unwrap();
+        let out = s.run(&["propose"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("budget tolerance"));
+    }
+    fs::write(&config, format!("{prior}\n[budget.tolerance]\nEUR = 6\n")).unwrap();
+    let packet = s.json(&["propose"]);
+    approve(&packet);
+    let applied = s.json(&args);
+    assert_eq!(applied["difference_after"]["EUR"], 6);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["changes"][0]["rows"].as_array().unwrap().len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn saved_matches_keep_manual_names_and_report_conflicts_without_writes() {

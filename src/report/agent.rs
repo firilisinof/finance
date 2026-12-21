@@ -112,6 +112,16 @@ impl Window<'_> {
     }
 }
 
+fn check_tolerance(tolerance: &Difference, difference: &Difference) -> Result<()> {
+    ensure!(
+        tolerance
+            .iter()
+            .all(|(c, t)| difference.contains_key(c) && *t >= 0),
+        "budget tolerance must use EUR or BRL and a nonnegative amount"
+    );
+    Ok(())
+}
+
 fn describe_conflicts(
     window: &Window<'_>,
     evidence: &budget::Evidence<'_>,
@@ -307,6 +317,7 @@ pub fn propose(
         }
     }
     let difference = window.difference(&opening)?;
+    check_tolerance(&conf.budget.tolerance, &difference)?;
     Ok(json!({
         "version": 1,
         "date": today,
@@ -315,6 +326,7 @@ pub fn propose(
         "snapshot": window.fingerprint(&difference)?,
         "difference_before": difference,
         "accepted_difference": conf.budget.accepted_difference.get(&today).cloned().unwrap_or_default(),
+        "tolerance": conf.budget.tolerance,
         "balances": balances,
         "months": months
     }))
@@ -496,6 +508,7 @@ pub fn execute(
         changes.push(json!({"month":start,"rows":rows,"confirmed_net":{"EUR":eur,"BRL":brl}}));
         plans.push(plan);
     }
+    check_tolerance(&conf.budget.tolerance, &difference)?;
     if plans.iter().all(|plan| plan.review.is_empty()) {
         let expected = conf
             .budget
@@ -503,13 +516,22 @@ pub fn execute(
             .get(&today)
             .cloned()
             .unwrap_or_default();
+        let tolerance = &conf.budget.tolerance;
         ensure!(
             expected.keys().all(|c| difference.contains_key(c)),
             "unknown expected currency"
         );
         for (currency, amount) in &difference {
+            let gap = amount
+                .checked_sub(expected.get(currency).copied().unwrap_or_default())
+                .context("balance difference overflow")?;
             ensure!(
-                expected.get(currency).copied().unwrap_or_default() == *amount,
+                gap.unsigned_abs()
+                    <= tolerance
+                        .get(currency)
+                        .copied()
+                        .unwrap_or_default()
+                        .unsigned_abs(),
                 "unexpected {currency} difference after decisions, check the budget before applying"
             );
         }

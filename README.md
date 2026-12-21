@@ -100,6 +100,8 @@ transfers = ["Own outgoing transfer", "Own incoming transfer"]
 
 Use account IDs from `finance balances --json`. Set exclusions for bank accounts outside your budget. Unconfigured cash, daily allowances and reserves default to zero. A daily allowance is additional to sheet estimates. Use exact transfer descriptions for pairs and map card payment descriptions to their bill labels. Check mappings against a preview before enabling automatic edits.
 
+By default the agent requires the sheet to match the bank and cash totals exactly. To accept small rounding gaps, set a [balance tolerance](docs/agent.md#use-another-orchestrator) per currency.
+
 Use a distinct label for each card. A label helps the agent identify a payment. Use a verified [`pay_bill` decision](docs/agent.md) for a full payment in the same month. Direct reconciliation flags unlinked payments for review. Open bills stay in the forecast as estimates. Use the reviewed rules below for a financed balance or a payment in an adjacent month.
 
 ### Reviewed transactions
