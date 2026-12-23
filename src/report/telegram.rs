@@ -1,4 +1,4 @@
-use super::{Daily, Note};
+use super::Daily;
 use crate::{
     budget::{Outlook, Review},
     notify::Markdown,
@@ -16,21 +16,6 @@ fn balances(message: &mut Markdown, values: &[Outlook], select: fn(&Outlook) -> 
         } else {
             message.text(&value);
         }
-    }
-}
-
-fn note(value: &Note) -> String {
-    match value {
-        Note::Expected(name) => format!("{name} may include pending activity."),
-        Note::Financed {
-            currency,
-            due,
-            principal,
-        } => format!(
-            "{} financed on {}. Unlisted installments and fees are excluded.",
-            money(currency, *principal),
-            due.format("%-d %b %Y")
-        ),
     }
 }
 
@@ -100,11 +85,6 @@ impl Daily {
                 balances(message, &forecast.balances, |b| b.closing);
             }
         }
-        if !self.notes.is_empty() {
-            message.text("\n\n");
-            message.bold("Notes");
-            bullets(message, self.notes.iter().map(note));
-        }
     }
 }
 
@@ -129,7 +109,7 @@ fn money(currency: &str, cents: i64) -> String {
 mod tests {
     use super::*;
     use crate::budget::Reason;
-    use crate::report::{Horizon, summary};
+    use crate::report::{Horizon, Note, summary};
 
     #[test]
     fn formats_signed_minor_units_without_rounding() {
@@ -186,13 +166,9 @@ R$3,400\.01  ·  €201\.00
 *Spending room*
 Before stipend · 4 Apr 2026
 Room  *−R$12\.34*  ·  €50\.10
-End  R$3,410\.01  ·  €211\.00
-
-*Notes*
-• Example Bank may include pending activity\."
+End  R$3,410\.01  ·  €211\.00"
         );
         daily.applied = true;
-        daily.notes.clear();
         let message = daily.telegram();
         assert!(message.as_str().contains("\nApplied · 12 new · 3 updated"));
         assert!(!message.as_str().contains("Notes"));
@@ -267,7 +243,7 @@ End  R$3,410\.01  ·  €211\.00
     }
 
     #[test]
-    fn shows_multiple_horizons_and_preserves_material_caveats() {
+    fn shows_multiple_horizons_without_forecast_notes() {
         let mut daily = sample();
         daily.forecasts.push(Horizon {
             label: "Budget end",
@@ -292,8 +268,9 @@ End  R$3,410\.01  ·  €211\.00
         let text = message.as_str();
         assert_eq!(text.matches("Current balance").count(), 1);
         assert!(text.contains("Budget end · 31 Jul 2026\nRoom  *−€2\\.05*\nEnd  €350\\.00"));
-        assert!(text.contains(r"R$1,200\.45 financed"));
-        assert!(text.contains("installments and fees"));
+        assert!(!text.contains("Notes"));
+        assert!(!text.contains("pending activity"));
+        assert!(!text.contains("financed"));
     }
 
     #[test]
