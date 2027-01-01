@@ -799,3 +799,63 @@ fn one_statement_cannot_be_both_financed_and_fully_paid() -> Result<()> {
     }
     Ok(())
 }
+
+/// Two booked payments on one day, optionally repeating the amount.
+fn repeated(amounts: [i64; 2]) -> Snapshot {
+    let mut s = example();
+    s.entries.truncate(2);
+    for (e, amount) in s.entries.iter_mut().zip(amounts) {
+        e.date = day(8);
+        e.amount = amount;
+        e.description = "Bakery".into();
+    }
+    s
+}
+
+fn post_both() -> Vec<Decision> {
+    [0, 1]
+        .map(|entry| Decision::Post {
+            entry,
+            description: None,
+        })
+        .into()
+}
+
+#[test]
+fn separate_payments_to_one_merchant_on_one_day_are_all_posted() -> Result<()> {
+    for (amounts, names) in [
+        ([-250, -410], ["Bakery", "Bakery"]),
+        ([-250, -250], ["Bakery", "Bakery (2)"]),
+    ] {
+        let s = repeated(amounts);
+        let p = decide(&s, &[], post_both())?;
+        assert_eq!(p.added, 2);
+        let mut posted: Vec<_> = p
+            .links
+            .iter()
+            .map(|l| l.row.as_ref().unwrap())
+            .map(|r| (r.amount, r.description.as_str()))
+            .collect();
+        posted.sort_by_key(|(_, name)| name.len());
+        assert_eq!(posted, [(amounts[0], names[0]), (amounts[1], names[1])]);
+        // each saved link must find its own row on the next run
+        let mut history = History::new();
+        history.links = p.links;
+        let b = Budget::default();
+        let replay = prepare(&fixture(&s), &p.rows, &b, day(1), day(30), &history)?;
+        assert!(replay.conflicts.is_empty() && replay.entries.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_payments_still_defer_to_sheet_rows_and_provisional_entries() {
+    let s = repeated([-250, -250]);
+    let mut old = row(8, -250, false);
+    assert!(decide(&s, std::slice::from_ref(&old), post_both()).is_err());
+    old.estimated = true;
+    assert!(decide(&s, &[old], post_both()).is_err());
+    let mut provisional = s;
+    provisional.entries[1].id = "provisional:sample".into();
+    assert!(decide(&provisional, &[], post_both()).is_err());
+}

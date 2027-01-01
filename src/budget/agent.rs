@@ -505,6 +505,8 @@ impl Work<'_> {
             );
             Ok(())
         };
+        // rows added by this review for booked entries, each with its own bank reference
+        let mut posted = HashSet::new();
         for decision in decisions {
             let mut statement = None;
             let (entries, row) = match decision {
@@ -624,12 +626,16 @@ impl Work<'_> {
                 Decision::Post { entry, description } => {
                     let e = take(entry, false)?;
                     let currency = &account(s, &e.account)?.currency;
-                    let name = description.as_deref().unwrap_or_else(|| label(b, e)).trim();
+                    let mut name = description
+                        .as_deref()
+                        .unwrap_or_else(|| label(b, e))
+                        .trim()
+                        .to_owned();
                     ensure!(
                         !name.is_empty()
                             && name.len() <= 512
                             && !name.chars().any(char::is_control)
-                            && !b.reserved(currency, name)
+                            && !b.reserved(currency, &name)
                             && !b.transfers.contains(&e.description)
                             && !history
                                 .applied
@@ -637,26 +643,48 @@ impl Work<'_> {
                         "invalid posting for entry {entry}"
                     );
                     ensure!(
-                        !self.plan.rows.iter().any(|r| r.currency == *currency
-                            && ((r.date == e.date
-                                && (r.amount == e.amount || r.description == name))
-                                || (r.estimated
-                                    && (r.description == name || r.description == label(b, e)))
-                                || (r.amount == e.amount
-                                    && same_window(r.date, e.date, 7)
-                                    && (r.estimated
-                                        || r.description == name
-                                        || r.description == label(b, e))))),
+                        !self
+                            .plan
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .any(|(i, r)| (e.is_provisional() || !posted.contains(&i))
+                                && r.currency == *currency
+                                && ((r.date == e.date
+                                    && (r.amount == e.amount || r.description == name))
+                                    || (r.estimated
+                                        && (r.description == name
+                                            || r.description == label(b, e)))
+                                    || (r.amount == e.amount
+                                        && same_window(r.date, e.date, 7)
+                                        && (r.estimated
+                                            || r.description == name
+                                            || r.description == label(b, e))))),
                         "possible duplicate for entry {entry}, match or defer"
                     );
+                    // identical rows would leave their saved links ambiguous on the next run
+                    let base = name.clone();
+                    let mut copy = 1;
+                    while self.plan.rows.iter().any(|r| {
+                        r.date == e.date
+                            && r.amount == e.amount
+                            && r.currency == *currency
+                            && r.description == name
+                    }) {
+                        copy += 1;
+                        name = format!("{base} ({copy})");
+                    }
                     let target = Row {
                         date: e.date,
                         amount: e.amount,
                         currency: currency.clone(),
-                        description: name.to_owned(),
+                        description: name,
                         estimated: false,
                     };
                     adjust(&mut expected, currency, e.amount)?;
+                    if !e.is_provisional() {
+                        posted.insert(self.plan.rows.len());
+                    }
                     self.plan.rows.push(target.clone());
                     self.plan.added += 1;
                     (vec![e.clone()], Some(target))
